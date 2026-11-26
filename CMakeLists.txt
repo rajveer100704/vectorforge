@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.20)
+project(VectorForge VERSION 0.10.0 LANGUAGES CXX)
+
+option(VECTORFORGE_BUILD_TESTS "Build VectorForge tests" ON)
+option(VECTORFORGE_BUILD_EXAMPLES "Build VectorForge examples" ON)
+option(VECTORFORGE_BUILD_BENCHMARKS "Build VectorForge benchmarks" ON)
+
+add_library(vectorforge
+    src/distance.cpp
+    src/flat_index.cpp
+    src/storage.cpp
+    src/product_quantizer.cpp
+    src/ivf_pq_index.cpp
+    src/vamana_index.cpp
+    src/disk_vamana_index.cpp
+    src/segment.cpp
+)
+target_include_directories(vectorforge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(vectorforge PUBLIC cxx_std_20)
+
+if(MSVC)
+    target_compile_options(vectorforge PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(vectorforge PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+endif()
+
+if(VECTORFORGE_BUILD_EXAMPLES)
+    add_executable(vectorforge_demo examples/basic.cpp)
+    target_link_libraries(vectorforge_demo PRIVATE vectorforge)
+    add_executable(vectorforge_segment_ingest examples/segment_ingest.cpp)
+    target_link_libraries(vectorforge_segment_ingest PRIVATE vectorforge)
+endif()
+
+if(VECTORFORGE_BUILD_BENCHMARKS)
+    add_executable(vectorforge_bench benchmarks/flat_bench.cpp)
+    target_link_libraries(vectorforge_bench PRIVATE vectorforge)
+    add_executable(vectorforge_ivf_pq_bench benchmarks/ivf_pq_bench.cpp)
+    target_link_libraries(vectorforge_ivf_pq_bench PRIVATE vectorforge)
+    add_executable(vectorforge_graph_bench benchmarks/graph_bench.cpp)
+    target_link_libraries(vectorforge_graph_bench PRIVATE vectorforge)
+    add_executable(vectorforge_disk_graph_bench benchmarks/disk_graph_bench.cpp)
+    target_link_libraries(vectorforge_disk_graph_bench PRIVATE vectorforge)
+    add_executable(vectorforge_async_disk_bench benchmarks/async_disk_bench.cpp)
+    target_link_libraries(vectorforge_async_disk_bench PRIVATE vectorforge)
+    add_executable(vectorforge_pq_disk_bench benchmarks/pq_disk_bench.cpp)
+    target_link_libraries(vectorforge_pq_disk_bench PRIVATE vectorforge)
+    add_executable(vectorforge_segment_bench benchmarks/segment_bench.cpp)
+    target_link_libraries(vectorforge_segment_bench PRIVATE vectorforge)
+endif()
+
+if(VECTORFORGE_BUILD_TESTS)
+    enable_testing()
+    add_executable(vectorforge_tests tests/test_main.cpp)
+    target_link_libraries(vectorforge_tests PRIVATE vectorforge)
+    add_test(NAME vectorforge_tests COMMAND vectorforge_tests)
+endif()

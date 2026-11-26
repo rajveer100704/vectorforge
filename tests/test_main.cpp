@@ -1,0 +1,464 @@
+#include "vectorforge/distance.hpp"
+#include "vectorforge/disk_vamana_index.hpp"
+#include "vectorforge/flat_index.hpp"
+#include "vectorforge/ivf_pq_index.hpp"
+#include "vectorforge/product_quantizer.hpp"
+#include "vectorforge/segment.hpp"
+#include "vectorforge/vamana_index.hpp"
+
+#include <array>
+#include <cmath>
+#include <cerrno>
+#include <filesystem>
+#include <iostream>
+#include <fstream>
+#include <random>
+#include <vector>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+
+namespace {
+int failures = 0;
+void check(bool condition, const std::string& message) {
+    if (!condition) { ++failures; std::cerr << "FAIL: " << message << '\n'; }
+}
+template <typename Function>
+void check_throws(Function&& function, const std::string& message) {
+    try { function(); check(false, message); }
+    catch (const std::exception&) { check(true, message); }
+}
+void test_distances() {
+    const std::array<float, 3> x{1.0F, 0.0F, 0.0F};
+    const std::array<float, 3> y{0.0F, 1.0F, 0.0F};
+    const std::array<float, 3> z{2.0F, 0.0F, 0.0F};
+    check(std::abs(vectorforge::squared_l2(x, y) - 2.0F) < 1e-6F, "squared L2 distance");
+    check(std::abs(vectorforge::cosine_distance(x, y) - 1.0F) < 1e-6F, "orthogonal cosine distance");
+    check(std::abs(vectorforge::cosine_distance(x, z)) < 1e-6F, "parallel cosine distance");
+    check_throws([&] { (void)vectorforge::squared_l2(x, std::span<const float>(y.data(), 2)); }, "distance rejects mismatched dimensions");
+}
+void test_cosine_search_and_ties() {
+    vectorforge::FlatIndex index(3, vectorforge::Metric::cosine);
+    index.insert(30, std::array<float, 3>{0.0F, 1.0F, 0.0F});
+    index.insert(20, std::array<float, 3>{1.0F, 0.0F, 0.0F});
+    index.insert(10, std::array<float, 3>{2.0F, 0.0F, 0.0F});
+    const auto results = index.search(std::array<float, 3>{1.0F, 0.0F, 0.0F}, 3);
+    check(results.size() == 3, "search returns requested result count");
+    check(results[0].id == 10 && results[1].id == 20, "ties are deterministically ordered by ID");
+    check(results[2].id == 30, "orthogonal vector ranks after parallel vectors");
+    check(index.search(std::array<float, 3>{1.0F, 0.0F, 0.0F}, 0).empty(), "top_k zero returns empty results");
+}
+void test_l2_search() {
+    vectorforge::FlatIndex index(2, vectorforge::Metric::l2);
+    index.insert(1, std::array<float, 2>{0.0F, 0.0F});
+    index.insert(2, std::array<float, 2>{2.0F, 2.0F});
+    index.insert(3, std::array<float, 2>{1.0F, 1.0F});
+    const auto results = index.search(std::array<float, 2>{0.8F, 0.8F}, 2);
+    check(results.size() == 2 && results[0].id == 3, "L2 search returns closest vector first");
+}
+void test_validation_and_batch() {
+    vectorforge::FlatIndex index(2);
+    check_throws([&] { index.insert(1, std::array<float, 3>{1.0F, 2.0F, 3.0F}); }, "insert rejects wrong dimensions");
+    check_throws([&] { index.insert(1, std::array<float, 2>{NAN, 0.0F}); }, "insert rejects NaN");
+    index.insert(1, std::array<float, 2>{1.0F, 0.0F});
+    check_throws([&] { index.insert(1, std::array<float, 2>{0.0F, 1.0F}); }, "insert rejects duplicate IDs");
+    const std::array<std::uint64_t, 2> ids{2, 3};
+    const std::array<float, 4> data{0.0F, 1.0F, -1.0F, 0.0F};
+    index.insert_batch(ids, data);
+    check(index.size() == 3 && index.contains(3), "batch insert stores rows and IDs");
+    const std::array<std::uint64_t, 2> duplicate_ids{4, 4};
+    check_throws([&] { index.insert_batch(duplicate_ids, data); }, "batch insert rejects duplicate IDs transactionally");
+    check(index.size() == 3, "failed batch leaves existing index unchanged");
+}
+void test_product_quantizer() {
+    constexpr std::size_t dimension = 4;
+    std::vector<float> training;
+    training.reserve(64 * dimension);
+    for (std::size_t row = 0; row < 64; ++row) {
+        const float base = static_cast<float>(row % 8) * 0.25F;
+        training.push_back(base);
+        training.push_back(base + 0.05F);
+        training.push_back(static_cast<float>(row / 8) * 0.2F);
+        training.push_back(static_cast<float>(row % 3) * 0.1F);
+    }
+
+    vectorforge::ProductQuantizer pq(dimension, 2, 4);
+    check_throws([&] { (void)pq.encode(std::array<float, 4>{0.0F, 0.0F, 0.0F, 0.0F}); },
+                 "PQ rejects encode before training");
+    pq.train(training, 12, 123);
+    check(pq.trained() && pq.code_size() == 2, "PQ trains and reports compact code size");
+
+    const std::array<float, 4> query{0.42F, 0.47F, 0.61F, 0.12F};
+    const auto code = pq.encode(query);
+    const auto reconstructed = pq.decode(code);
+    const auto table = pq.build_l2_distance_table(query);
+    const float table_distance = pq.approximate_l2(code, table);
+    const float direct_distance = pq.approximate_l2(query, code);
+    check(code.size() == 2 && reconstructed.size() == 4, "PQ encoding and decoding have expected shapes");
+    check(std::isfinite(table_distance) && std::abs(table_distance - direct_distance) < 1e-5F,
+          "PQ lookup-table distance matches direct approximate distance");
+    check(table_distance >= 0.0F, "PQ approximate L2 distance is non-negative");
+    check_throws([&] { (void)pq.encode(std::array<float, 3>{1.0F, 2.0F, 3.0F}); },
+                 "PQ rejects vectors with the wrong dimension");
+}
+
+
+void test_ivf_pq_index() {
+    constexpr std::size_t rows = 256;
+    constexpr std::size_t dimension = 8;
+    std::vector<std::uint64_t> ids(rows);
+    std::vector<float> vectors(rows * dimension);
+    std::mt19937 generator(7);
+    std::normal_distribution<float> distribution(0.0F, 1.0F);
+    for (std::size_t row = 0; row < rows; ++row) {
+        ids[row] = static_cast<std::uint64_t>(1000 + row);
+        for (std::size_t d = 0; d < dimension; ++d) {
+            vectors[row * dimension + d] = distribution(generator);
+        }
+    }
+
+    vectorforge::IvfPqIndex index(dimension, 8, 2, 8, vectorforge::Metric::cosine);
+    check_throws([&] { (void)index.search(std::array<float, 8>{1,0,0,0,0,0,0,0}, 5); },
+                 "IVF-PQ rejects search before build");
+    index.build(ids, vectors, 5, 5, 17);
+    check(index.trained() && index.size() == rows, "IVF-PQ builds and reports vector count");
+    check(index.code_size() == 2, "IVF-PQ reports bytes per vector code");
+
+    const std::array<float, 8> query{0.3F, -0.1F, 0.8F, 0.2F, -0.4F, 0.7F, 0.1F, -0.2F};
+    vectorforge::FlatIndex exact(dimension, vectorforge::Metric::cosine);
+    exact.insert_batch(ids, vectors);
+    const auto truth = exact.search(query, 10);
+    const auto approximate = index.search(query, 10, 8, 100);
+    check(approximate.size() == 10, "IVF-PQ returns top-k results");
+    bool matches = truth.size() == approximate.size();
+    for (std::size_t i = 0; matches && i < truth.size(); ++i) {
+        matches = truth[i].id == approximate[i].id;
+    }
+    check(matches, "probing all lists and reranking all rows matches exact ground truth");
+    check_throws([&] { (void)index.search(query, 10, 0, 4); }, "IVF-PQ rejects nprobe zero");
+    check_throws([&] {
+        const std::array<std::uint64_t, 2> duplicate_ids{1, 1};
+        const std::array<float, 16> duplicate_vectors{};
+        vectorforge::IvfPqIndex duplicate_index(dimension, 1, 2, 2);
+        duplicate_index.build(duplicate_ids, duplicate_vectors);
+    }, "IVF-PQ rejects duplicate IDs");
+}
+
+
+void test_vamana_graph_index() {
+    constexpr std::size_t rows = 128;
+    constexpr std::size_t dimension = 8;
+    std::vector<std::uint64_t> ids(rows);
+    std::vector<float> vectors(rows * dimension);
+    std::mt19937 generator(91);
+    std::normal_distribution<float> distribution(0.0F, 1.0F);
+    for (std::size_t row = 0; row < rows; ++row) {
+        ids[row] = static_cast<std::uint64_t>(5000 + row);
+        for (std::size_t d = 0; d < dimension; ++d) {
+            vectors[row * dimension + d] = distribution(generator);
+        }
+    }
+
+    vectorforge::VamanaIndex graph(dimension, vectorforge::Metric::cosine, 12);
+    const std::array<float, 8> query{0.3F, -0.1F, 0.8F, 0.2F, -0.4F, 0.7F, 0.1F, -0.2F};
+    check_throws([&] { (void)graph.search(query, 5, 16); },
+                 "graph rejects search before build");
+    graph.build(ids, vectors, 32, 1.2F, 2, 17);
+    check(graph.built() && graph.size() == rows, "graph builds and reports vector count");
+    check(graph.average_degree() > 0.0 && graph.average_degree() <= 12.0,
+          "graph degree respects configured maximum");
+    check_throws([&] { (void)graph.search(std::array<float, 7>{1,2,3,4,5,6,7}, 5, 16); },
+                 "graph rejects mismatched query dimension");
+    check_throws([&] { (void)graph.search(query, 5, 0); },
+                 "graph rejects zero search list");
+
+    vectorforge::FlatIndex exact(dimension, vectorforge::Metric::cosine);
+    exact.insert_batch(ids, vectors);
+    const auto truth = exact.search(query, 10);
+    const auto exhaustive_graph = graph.search(query, 10, rows);
+    bool exact_match = truth.size() == exhaustive_graph.size();
+    for (std::size_t i = 0; exact_match && i < truth.size(); ++i) {
+        exact_match = truth[i].id == exhaustive_graph[i].id &&
+            std::abs(truth[i].distance - exhaustive_graph[i].distance) < 1e-5F;
+    }
+    check(exact_match, "large graph beam traverses connected graph and matches exact ground truth");
+
+    const auto approximate = graph.search(query, 10, 24);
+    check(!approximate.empty() && approximate.size() <= 10,
+          "graph ANN search returns up to top-k results");
+
+    const std::array<std::uint64_t, 2> duplicate_ids{7, 7};
+    const std::array<float, 16> duplicate_vectors{};
+    vectorforge::VamanaIndex invalid(8, vectorforge::Metric::cosine, 8);
+    check_throws([&] { invalid.build(duplicate_ids, duplicate_vectors, 16, 1.2F, 1, 3); },
+                 "graph builder rejects duplicate IDs");
+}
+
+void test_disk_vamana_index() {
+    constexpr std::size_t rows = 160;
+    constexpr std::size_t dimension = 8;
+    std::vector<std::uint64_t> ids(rows);
+    std::vector<float> vectors(rows * dimension);
+    std::mt19937 generator(1234);
+    std::normal_distribution<float> distribution(0.0F, 1.0F);
+    for (std::size_t row = 0; row < rows; ++row) {
+        ids[row] = static_cast<std::uint64_t>(9000 + row);
+        for (std::size_t d = 0; d < dimension; ++d) {
+            vectors[row * dimension + d] = distribution(generator);
+        }
+    }
+
+    vectorforge::VamanaIndex graph(dimension, vectorforge::Metric::cosine, 12);
+    graph.build(ids, vectors, 32, 1.2F, 2, 19);
+    const auto path = std::filesystem::temp_directory_path() / "vectorforge-test-disk-graph.vfann";
+    const auto truncated_path = std::filesystem::temp_directory_path() / "vectorforge-test-disk-graph-truncated.vfann";
+    const auto pq_path = std::filesystem::temp_directory_path() / "vectorforge-test-disk-graph-pq.vfann";
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(truncated_path, ignored);
+    std::filesystem::remove(pq_path, ignored);
+
+    vectorforge::DiskVamanaIndex::save(graph, path);
+    auto disk = vectorforge::DiskVamanaIndex::open(path, 3);
+    check(disk.is_open() && disk.size() == rows && disk.dimension() == dimension,
+          "disk graph opens and restores index metadata");
+    disk.validate_full();
+    check(true, "full disk graph payload validation accepts a valid index");
+    check_throws([&] { (void)vectorforge::DiskVamanaIndex::open(path, 0); },
+                 "disk graph rejects zero asynchronous I/O threads");
+    check(disk.edge_count() > 0 && disk.mapped_bytes() == std::filesystem::file_size(path),
+          "disk graph maps a non-empty CSR index file");
+
+    const std::array<float, 8> query{0.3F, -0.1F, 0.8F, 0.2F, -0.4F, 0.7F, 0.1F, -0.2F};
+    const auto memory_results = graph.search(query, 10, rows);
+    const auto disk_results = disk.search(query, 10, rows);
+    bool same = memory_results.size() == disk_results.size();
+    for (std::size_t i = 0; same && i < memory_results.size(); ++i) {
+        same = memory_results[i].id == disk_results[i].id &&
+            std::abs(memory_results[i].distance - disk_results[i].distance) < 1e-5F;
+    }
+    check(same, "disk-backed exhaustive beam search matches in-memory graph results");
+    check_throws([&] { (void)disk.search_pq(query, 10, rows, rows); },
+                 "PQ search rejects an index without persisted PQ codes");
+    const auto async_results = disk.search_async(query, 10, rows, 8);
+    bool async_same = memory_results.size() == async_results.size();
+    for (std::size_t i = 0; async_same && i < memory_results.size(); ++i) {
+        async_same = memory_results[i].id == async_results[i].id &&
+            std::abs(memory_results[i].distance - async_results[i].distance) < 1e-5F;
+    }
+    check(async_same, "batched asynchronous pread exhaustive search matches in-memory graph results");
+    check_throws([&] { (void)disk.search_async(query, 5, 32, 0); },
+                 "asynchronous disk search rejects zero I/O batch");
+    check_throws([&] { (void)disk.search(std::array<float, 7>{1,2,3,4,5,6,7}, 5, 32); },
+                 "disk graph rejects mismatched query dimension");
+    check_throws([&] { (void)disk.search(query, 5, 0); },
+                 "disk graph rejects zero search list");
+
+    vectorforge::DiskVamanaIndex::save_pq(graph, pq_path, 4, 16, 5, 23);
+    auto pq_disk = vectorforge::DiskVamanaIndex::open(pq_path, 1);
+    check(pq_disk.has_pq() && pq_disk.pq_code_size() == 4,
+          "PQ graph file persists and restores code size metadata");
+    pq_disk.validate_full();
+    check(true, "full disk graph validation accepts valid persisted PQ codes");
+    const auto pq_exhaustive = pq_disk.search_pq(query, 10, rows, rows);
+    bool pq_exact_match = memory_results.size() == pq_exhaustive.size();
+    for (std::size_t i = 0; pq_exact_match && i < memory_results.size(); ++i) {
+        pq_exact_match = memory_results[i].id == pq_exhaustive[i].id &&
+            std::abs(memory_results[i].distance - pq_exhaustive[i].distance) < 1e-5F;
+    }
+    check(pq_exact_match, "PQ search reranks exhaustive candidates to exact results");
+    const auto pq_approximate = pq_disk.search_pq(query, 10, 64, 32);
+    check(!pq_approximate.empty() && pq_approximate.size() <= 10,
+          "PQ-guided graph search returns top-k candidates");
+#if defined(__linux__)
+    try {
+        const auto io_uring_results = pq_disk.search_pq(
+            query, 10, rows, rows, vectorforge::RerankBackend::io_uring);
+        bool io_uring_matches = io_uring_results.size() == pq_exhaustive.size();
+        for (std::size_t i = 0; io_uring_matches && i < io_uring_results.size(); ++i) {
+            io_uring_matches = io_uring_results[i].id == pq_exhaustive[i].id &&
+                std::abs(io_uring_results[i].distance - pq_exhaustive[i].distance) < 1e-5F;
+        }
+        check(io_uring_matches, "io_uring reranking returns the same exact shortlist results as mmap");
+    } catch (const std::system_error& error) {
+        const int code = error.code().value();
+        const bool policy_blocked = code == EPERM || code == EACCES || code == ENOSYS ||
+                                    code == EOPNOTSUPP || code == ENOMEM;
+        check(policy_blocked, "io_uring is either functional or reports an expected kernel/policy limitation");
+    }
+#else
+    check_throws([&] {
+        (void)pq_disk.search_pq(query, 10, rows, rows, vectorforge::RerankBackend::io_uring);
+    }, "io_uring backend is explicitly unavailable on non-Linux platforms");
+#endif
+    check_throws([&] { (void)pq_disk.search_pq(query, 10, 64, 0); },
+                 "PQ graph search rejects a zero rerank candidate count");
+    pq_disk = vectorforge::DiskVamanaIndex{};
+
+    // Corrupt the entry-point PQ code. Structural open should stay fast and
+    // succeed; explicit full validation and query-time validation must catch it.
+    const auto corrupt_pq_path = std::filesystem::temp_directory_path() / "vectorforge-test-disk-graph-bad-pq.vfann";
+    std::filesystem::copy_file(pq_path, corrupt_pq_path, std::filesystem::copy_options::overwrite_existing);
+    std::uint64_t entrypoint = 0;
+    std::uint64_t pq_codes_offset = 0;
+    std::uint32_t pq_subquantizers = 0;
+    {
+        std::ifstream metadata(pq_path, std::ios::binary);
+        metadata.seekg(32);
+        metadata.read(reinterpret_cast<char*>(&entrypoint), sizeof(entrypoint));
+        metadata.seekg(112);
+        metadata.read(reinterpret_cast<char*>(&pq_codes_offset), sizeof(pq_codes_offset));
+        metadata.seekg(128);
+        metadata.read(reinterpret_cast<char*>(&pq_subquantizers), sizeof(pq_subquantizers));
+        if (!metadata) throw std::runtime_error("failed to read PQ header fields in test");
+    }
+    {
+        std::fstream corrupt(corrupt_pq_path, std::ios::binary | std::ios::in | std::ios::out);
+        const std::uint64_t bad_code_offset = pq_codes_offset + entrypoint * pq_subquantizers;
+        corrupt.seekp(static_cast<std::streamoff>(bad_code_offset));
+        const char invalid_code = static_cast<char>(255);
+        corrupt.write(&invalid_code, 1);
+        if (!corrupt) throw std::runtime_error("failed to corrupt PQ code in test");
+    }
+    auto structurally_opened_bad_pq = vectorforge::DiskVamanaIndex::open(corrupt_pq_path, 1);
+    check(structurally_opened_bad_pq.is_open(),
+          "structural open does not scan every PQ payload page");
+    check_throws([&] { structurally_opened_bad_pq.validate_full(); },
+                 "full validation catches an invalid persisted PQ code");
+    check_throws([&] { (void)structurally_opened_bad_pq.search_pq(query, 10, 64, 32); },
+                 "PQ search catches an invalid code when the entry point is touched");
+    structurally_opened_bad_pq = vectorforge::DiskVamanaIndex{};
+
+    const auto corrupt_path = std::filesystem::temp_directory_path() / "vectorforge-test-disk-graph-corrupt.vfann";
+    std::filesystem::copy_file(path, corrupt_path, std::filesystem::copy_options::overwrite_existing);
+    {
+        std::fstream corrupt(corrupt_path, std::ios::binary | std::ios::in | std::ios::out);
+        corrupt.seekg(16); // First metadata field (dimension), covered by header checksum.
+        char byte = 0;
+        corrupt.read(&byte, 1);
+        corrupt.clear();
+        corrupt.seekp(16);
+        byte = static_cast<char>(byte ^ 0x01);
+        corrupt.write(&byte, 1);
+    }
+    check_throws([&] { (void)vectorforge::DiskVamanaIndex::open(corrupt_path); },
+                 "disk graph loader rejects a header checksum mismatch");
+    {
+        std::ofstream truncated(truncated_path, std::ios::binary | std::ios::trunc);
+        truncated.write("VFDISK07", 8);
+    }
+    check_throws([&] { (void)vectorforge::DiskVamanaIndex::open(truncated_path); },
+                 "disk graph loader rejects truncated files");
+    vectorforge::VamanaIndex unbuilt(dimension, vectorforge::Metric::cosine, 8);
+    check_throws([&] { vectorforge::DiskVamanaIndex::save(unbuilt, path); },
+                 "disk graph saver rejects an unbuilt graph");
+
+    disk = vectorforge::DiskVamanaIndex{};
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(truncated_path, ignored);
+    std::filesystem::remove(corrupt_path, ignored);
+    std::filesystem::remove(corrupt_pq_path, ignored);
+    std::filesystem::remove(pq_path, ignored);
+}
+
+
+void test_streaming_segment() {
+    const auto path = std::filesystem::temp_directory_path() / "vectorforge-test-streaming.vfseg";
+    const auto corrupt_path = std::filesystem::temp_directory_path() / "vectorforge-test-streaming-corrupt.vfseg";
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(corrupt_path, ignored);
+
+    const std::array<std::uint64_t, 2> ids_a{101, 102};
+    const std::array<float, 6> vectors_a{1.0F, 0.0F, 0.0F, 0.0F, 3.0F, 4.0F};
+    const std::array<std::uint64_t, 1> ids_b{103};
+    const std::array<float, 3> vectors_b{0.0F, 0.0F, 0.0F};
+    {
+        vectorforge::VectorSegmentWriter writer(path, 3, vectorforge::Metric::cosine, 2);
+        writer.append(ids_a, vectors_a);
+        writer.append(ids_b, vectors_b);
+        check(writer.rows_written() == 3 && writer.buffer_rows() == 2,
+              "streaming segment writer reports rows and bounded batch capacity");
+        writer.finalize();
+        check(writer.finalized(), "streaming segment writer finalizes atomically");
+        check_throws([&] { writer.append(ids_b, vectors_b); },
+                     "streaming segment rejects appends after finalize");
+    }
+
+    auto segment = vectorforge::VectorSegment::open(path);
+    check(segment.is_open() && segment.size() == 3 && segment.dimension() == 3,
+          "streaming segment opens with expected metadata");
+    check(segment.id(0) == 101 && segment.id(2) == 103,
+          "streaming segment preserves IDs across append batches");
+    check(std::abs(segment.norm(1) - 5.0F) < 1e-6F,
+          "streaming segment persists vector norms");
+    check(segment.vector(1).size() == 3 && segment.vector(1)[1] == 3.0F &&
+          segment.vector(1)[2] == 4.0F,
+          "streaming segment exposes zero-copy vector spans");
+    check(segment.norm(2) == 0.0F, "streaming segment supports zero vectors");
+    segment.validate_full();
+    check(true, "streaming segment full payload validation succeeds");
+    check_throws([&] { (void)segment.id(3); }, "streaming segment rejects out-of-range row access");
+    check_throws([&] { vectorforge::VectorSegmentWriter overwrite(path, 3); },
+                 "immutable segment writer refuses to overwrite existing segments");
+    segment = vectorforge::VectorSegment{};
+
+    std::filesystem::copy_file(path, corrupt_path, std::filesystem::copy_options::overwrite_existing);
+    {
+        std::fstream file(corrupt_path, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(128 + 16);
+        const char corrupt_value = static_cast<char>(0x7f);
+        file.write(&corrupt_value, 1);
+    }
+    auto corrupt = vectorforge::VectorSegment::open(corrupt_path);
+    check(corrupt.is_open(), "structural segment open does not scan every payload byte");
+    check_throws([&] { corrupt.validate_full(); },
+                 "streaming segment full validation detects payload corruption");
+    corrupt = vectorforge::VectorSegment{};
+
+    const auto invalid_path = std::filesystem::temp_directory_path() / "vectorforge-test-streaming-invalid.vfseg";
+    std::filesystem::remove(invalid_path, ignored);
+    check_throws([&] {
+        vectorforge::VectorSegmentWriter invalid(invalid_path, 3, vectorforge::Metric::cosine, 2);
+        const std::array<std::uint64_t, 1> bad_id{1};
+        const std::array<float, 3> bad_vector{1.0F, NAN, 2.0F};
+        invalid.append(bad_id, bad_vector);
+    }, "streaming segment writer rejects non-finite vector values");
+
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(corrupt_path, ignored);
+    std::filesystem::remove(invalid_path, ignored);
+}
+
+void test_persistence() {
+    const auto path = std::filesystem::temp_directory_path() / "vectorforge-test-index.vfidx";
+    vectorforge::FlatIndex index(3, vectorforge::Metric::cosine);
+    index.insert(42, std::array<float, 3>{0.25F, 0.5F, 0.75F});
+    index.insert(99, std::array<float, 3>{1.0F, 0.0F, 0.0F});
+    index.save(path);
+    const auto restored = vectorforge::FlatIndex::load(path);
+    check(restored.size() == 2 && restored.dimension() == 3, "persistence restores index metadata");
+    check(restored.contains(42) && restored.contains(99), "persistence restores IDs");
+    const auto before = index.search(std::array<float, 3>{0.2F, 0.4F, 0.6F}, 2);
+    const auto after = restored.search(std::array<float, 3>{0.2F, 0.4F, 0.6F}, 2);
+    check(before.size() == after.size() && before[0].id == after[0].id, "persistence preserves search behavior");
+
+    const auto corrupt_path = std::filesystem::temp_directory_path() / "vectorforge-corrupt-index.vfidx";
+    {
+        std::ofstream corrupt(corrupt_path, std::ios::binary | std::ios::trunc);
+        corrupt << "VFORGE1";
+    }
+    check_throws([&] { (void)vectorforge::FlatIndex::load(corrupt_path); },
+                 "loader rejects truncated index files");
+    std::filesystem::remove(corrupt_path);
+    std::filesystem::remove(path);
+}
+}
+int main() {
+    test_distances(); test_cosine_search_and_ties(); test_l2_search(); test_validation_and_batch();
+    test_product_quantizer(); test_ivf_pq_index(); test_vamana_graph_index(); test_disk_vamana_index(); test_streaming_segment(); test_persistence();
+    if (failures != 0) { std::cerr << failures << " test(s) failed\n"; return 1; }
+    std::cout << "All VectorForge tests passed.\n";
+    return 0;
+}
