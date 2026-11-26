@@ -437,7 +437,7 @@ void validate_params(const VectorView& view, std::size_t entry, const VamanaBuil
     if (!std::isfinite(params.alpha) || params.alpha < 1.0F) {
         throw std::invalid_argument("alpha must be finite and at least 1.0");
     }
-    if (params.passes == 0 || params.passes > 8) throw std::invalid_argument("passes must be between 1 and 8");
+    if (params.passes == 0 || params.passes > 10) throw std::invalid_argument("passes must be between 1 and 10");
     if (!(params.max_batch_fraction > 0.0) || params.max_batch_fraction > 1.0) {
         throw std::invalid_argument("max_batch_fraction must be in (0, 1]");
     }

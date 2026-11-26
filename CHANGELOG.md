@@ -11,7 +11,8 @@
 - Added AVX2/FMA distance kernels with runtime dispatch and a scalar fallback (`distance_kernels.hpp`). Setting `VECTORFORGE_DISABLE_SIMD=1` forces the scalar path.
 - Added `VecsFile`, a memory-mapped, integrity-checked reader for fvecs/ivecs/bvecs datasets.
 - Added `vectorforge_vamana_compare` and `benchmarks/scripts/run_m1_sift.sh`, which produce reproducible SIFT1M comparisons as JSON lines.
-- The legacy builder (`VamanaIndex::build()`) is unchanged. On a fixed dataset it produces byte-identical output to v0.10.0, and it remains the default until the M1 evidence gate is reviewed.
+- **Vamana is now the default builder** (approved at the M1 review). `VamanaIndex::build()` uses it. The legacy refinement builder stays available through `build_legacy()`, the `GraphBuildAlgorithm` constructor argument, or `set_build_algorithm()`, and its output is byte-identical to v0.10.0. See `docs/graph-builders.md`.
+- v0.10 compatibility fixtures (`tests/fixtures/`), produced by the v0.10.0 library, are opened, validated and searched by the test suite.
 - Tests: kernel accuracy, graph analysis, recall at non-exhaustive beams, identical output across thread counts, tiny, duplicate-heavy and zero-vector datasets, disk round-trip, memory-budget enforcement, and vecs-reader integrity.
 
 ## 0.10.0

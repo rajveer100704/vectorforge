@@ -303,7 +303,7 @@ int main(int argc, char** argv) {
         vf::VamanaBuildReport report;
         const auto build_start = Clock::now();
         if (algorithm == "legacy") {
-            index.build(ids, base, build_list, alpha, passes, seed);
+            index.build_legacy(ids, base, build_list, alpha, passes, seed);
         } else if (algorithm == "vamana") {
             index.build_vamana(ids, base, params, &report);
         } else {

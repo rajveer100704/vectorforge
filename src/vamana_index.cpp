@@ -43,8 +43,10 @@ struct BestMax {
 
 } // namespace
 
-VamanaIndex::VamanaIndex(std::size_t dimension, Metric metric, std::size_t max_degree)
-    : dimension_(dimension), metric_(metric), max_degree_(max_degree) {
+VamanaIndex::VamanaIndex(std::size_t dimension, Metric metric, std::size_t max_degree,
+                         GraphBuildAlgorithm default_algorithm)
+    : dimension_(dimension), metric_(metric), max_degree_(max_degree), default_algorithm_(default_algorithm) {
+    set_build_algorithm(default_algorithm);
     if (dimension_ == 0) throw std::invalid_argument("dimension must be greater than zero");
     if (metric_ != Metric::l2 && metric_ != Metric::cosine) {
         throw std::invalid_argument("unsupported distance metric");
@@ -246,12 +248,38 @@ std::size_t VamanaIndex::mean_closest_row() const {
     return best;
 }
 
+void VamanaIndex::set_build_algorithm(GraphBuildAlgorithm algorithm) {
+    if (algorithm != GraphBuildAlgorithm::vamana && algorithm != GraphBuildAlgorithm::legacy_refinement) {
+        throw std::invalid_argument("unknown graph build algorithm");
+    }
+    default_algorithm_ = algorithm;
+}
+
 void VamanaIndex::build(std::span<const std::uint64_t> ids,
                         std::span<const float> flattened_vectors,
                         std::size_t build_list,
                         float alpha,
                         std::size_t refinement_passes,
                         std::uint32_t seed) {
+    if (default_algorithm_ == GraphBuildAlgorithm::legacy_refinement) {
+        build_legacy(ids, flattened_vectors, build_list, alpha, refinement_passes, seed);
+        return;
+    }
+    VamanaBuildParams params;
+    params.max_degree = max_degree_;
+    params.build_list = build_list;
+    params.alpha = alpha;
+    params.passes = refinement_passes;
+    params.seed = seed;
+    build_vamana(ids, flattened_vectors, params);
+}
+
+void VamanaIndex::build_legacy(std::span<const std::uint64_t> ids,
+                               std::span<const float> flattened_vectors,
+                               std::size_t build_list,
+                               float alpha,
+                               std::size_t refinement_passes,
+                               std::uint32_t seed) {
     if (build_list < max_degree_) {
         throw std::invalid_argument("build_list must be greater than or equal to max_degree");
     }

@@ -23,7 +23,7 @@ struct VamanaBuildParams {
     float alpha = 1.2F;
     // Number of insertion passes. With two or more passes the first uses
     // alpha = 1.0 and later passes use `alpha` (as in the original paper).
-    // A single pass uses `alpha` directly.
+    // A single pass uses `alpha` directly. Valid range: 1..10.
     std::size_t passes = 2;
     // Worker threads; 0 selects std::thread::hardware_concurrency().
     std::size_t threads = 0;

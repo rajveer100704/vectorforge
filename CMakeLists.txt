@@ -59,5 +59,7 @@ if(VECTORFORGE_BUILD_TESTS)
     enable_testing()
     add_executable(vectorforge_tests tests/test_main.cpp)
     target_link_libraries(vectorforge_tests PRIVATE vectorforge)
+    target_compile_definitions(vectorforge_tests PRIVATE
+        VECTORFORGE_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     add_test(NAME vectorforge_tests COMMAND vectorforge_tests)
 endif()

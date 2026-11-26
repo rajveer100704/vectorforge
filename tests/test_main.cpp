@@ -576,7 +576,7 @@ void test_vamana_builder() {
                                  std::to_string(vamana_recall) + ")");
 
     vectorforge::VamanaIndex legacy(dimension, Metric::l2, 16);
-    legacy.build(ids, vectors, 40, 1.2F, 2, 42);
+    legacy.build_legacy(ids, vectors, 40, 1.2F, 2, 42);
     const double legacy_recall = recall_at_k(legacy, exact, queries, dimension, 10, 32);
     check(legacy.build_algorithm() == vectorforge::GraphBuildAlgorithm::legacy_refinement,
           "legacy builder remains selectable");
@@ -755,11 +755,103 @@ void test_vecs_file() {
     std::filesystem::remove(ivecs, ignored);
     std::filesystem::remove(bvecs, ignored);
 }
+
+void test_default_builder_selection() {
+    using vectorforge::GraphBuildAlgorithm;
+    constexpr std::size_t rows = 600;
+    constexpr std::size_t dimension = 8;
+    const auto vectors = clustered_vectors(rows, dimension, 5, 4242);
+    std::vector<std::uint64_t> ids(rows);
+    for (std::size_t row = 0; row < rows; ++row) ids[row] = row * 11 + 3;
+
+    vectorforge::VamanaIndex defaulted(dimension, vectorforge::Metric::l2, 12);
+    check(defaulted.default_build_algorithm() == GraphBuildAlgorithm::vamana,
+          "new indexes default to the Vamana builder");
+    defaulted.build(ids, vectors, 32, 1.2F, 2, 7);
+    check(defaulted.build_algorithm() == GraphBuildAlgorithm::vamana,
+          "default build() constructs the graph with Vamana");
+
+    // build() with default arguments must equal an explicit build_vamana().
+    vectorforge::VamanaIndex explicit_vamana(dimension, vectorforge::Metric::l2, 12);
+    vectorforge::VamanaBuildParams params;
+    params.build_list = 32;
+    params.seed = 7;
+    explicit_vamana.build_vamana(ids, vectors, params);
+    const auto a = unique_temp("default-a.vfidx");
+    const auto b = unique_temp("default-b.vfidx");
+    vectorforge::DiskVamanaIndex::save(defaulted, a);
+    vectorforge::DiskVamanaIndex::save(explicit_vamana, b);
+    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    const std::string bytes_a((std::istreambuf_iterator<char>(fa)), std::istreambuf_iterator<char>());
+    const std::string bytes_b((std::istreambuf_iterator<char>(fb)), std::istreambuf_iterator<char>());
+    check(!bytes_a.empty() && bytes_a == bytes_b, "default build() is byte-identical to build_vamana() with the same parameters");
+
+    vectorforge::VamanaIndex legacy_by_constructor(dimension, vectorforge::Metric::l2, 12,
+                                                   GraphBuildAlgorithm::legacy_refinement);
+    legacy_by_constructor.build(ids, vectors, 32, 1.2F, 2, 7);
+    vectorforge::VamanaIndex legacy_by_setter(dimension, vectorforge::Metric::l2, 12);
+    legacy_by_setter.set_build_algorithm(GraphBuildAlgorithm::legacy_refinement);
+    legacy_by_setter.build(ids, vectors, 32, 1.2F, 2, 7);
+    vectorforge::VamanaIndex legacy_explicit(dimension, vectorforge::Metric::l2, 12);
+    legacy_explicit.build_legacy(ids, vectors, 32, 1.2F, 2, 7);
+    check(legacy_by_constructor.build_algorithm() == GraphBuildAlgorithm::legacy_refinement &&
+          legacy_by_setter.build_algorithm() == GraphBuildAlgorithm::legacy_refinement &&
+          legacy_explicit.build_algorithm() == GraphBuildAlgorithm::legacy_refinement,
+          "legacy builder is selectable by constructor, setter and build_legacy()");
+    // Determinism across thread counts through the public default path.
+    vectorforge::VamanaIndex one_thread(dimension, vectorforge::Metric::l2, 12);
+    params.threads = 1;
+    one_thread.build_vamana(ids, vectors, params);
+    vectorforge::DiskVamanaIndex::save(one_thread, b);
+    std::ifstream fc(b, std::ios::binary);
+    const std::string bytes_c((std::istreambuf_iterator<char>(fc)), std::istreambuf_iterator<char>());
+    check(bytes_a == bytes_c, "default Vamana construction is identical with 1 thread and all threads");
+    std::error_code ignored;
+    std::filesystem::remove(a, ignored);
+    std::filesystem::remove(b, ignored);
+}
+
+void test_v010_compatibility() {
+    // Files produced by the v0.10.0 library (tests/fixtures). Opening,
+    // validating and searching them must give the results v0.10.0 recorded.
+    const std::filesystem::path dir = VECTORFORGE_TEST_FIXTURES;
+    std::ifstream expected_file(dir / "v0.10-expected.txt");
+    std::vector<std::pair<std::uint64_t, float>> expected_graph, expected_pq;
+    std::string kind;
+    std::uint64_t id = 0;
+    float distance = 0.0F;
+    while (expected_file >> kind >> id >> distance) {
+        (kind == "graph" ? expected_graph : expected_pq).emplace_back(id, distance);
+    }
+    check(expected_graph.size() == 10 && expected_pq.size() == 10, "v0.10 fixture expectations load");
+    const std::array<float, 8> query{0.3F, -1.2F, 0.5F, 0.9F, -0.1F, 0.4F, 1.1F, -0.7F};
+    const auto matches = [](const std::vector<vectorforge::SearchResult>& got,
+                            const std::vector<std::pair<std::uint64_t, float>>& want) {
+        if (got.size() != want.size()) return false;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            if (got[i].id != want[i].first ||
+                std::abs(got[i].distance - want[i].second) > 1e-5F * std::max(1.0F, want[i].second)) return false;
+        }
+        return true;
+    };
+    auto graph = vectorforge::DiskVamanaIndex::open(dir / "v0.10-graph-cosine.vfidx", 1);
+    graph.validate_full();
+    check(matches(graph.search(query, 10, 64), expected_graph), "v0.10 graph index opens and searches identically");
+    auto pq = vectorforge::DiskVamanaIndex::open(dir / "v0.10-graph-pq-cosine.vfidx", 1);
+    pq.validate_full();
+    check(pq.has_pq() && matches(pq.search_pq(query, 10, 64, 32), expected_pq),
+          "v0.10 PQ graph index opens and searches identically");
+    auto segment = vectorforge::VectorSegment::open(dir / "v0.10-segment-cosine.vfseg");
+    segment.validate_full();
+    check(segment.size() == 300 && segment.dimension() == 8 && segment.id(0) == 50'000 && segment.id(299) == 50'000 + 299 * 13,
+          "v0.10 vector segment opens and validates");
+}
 }
 int main() {
     test_distances(); test_cosine_search_and_ties(); test_l2_search(); test_validation_and_batch();
     test_product_quantizer(); test_ivf_pq_index(); test_vamana_graph_index(); test_disk_vamana_index(); test_streaming_segment(); test_persistence();
     test_distance_kernels(); test_graph_analysis(); test_vamana_builder(); test_vamana_edge_cases(); test_vecs_file();
+    test_default_builder_selection(); test_v010_compatibility();
     if (failures != 0) { std::cerr << failures << " test(s) failed\n"; return 1; }
     std::cout << "All VectorForge tests passed.\n";
     return 0;
