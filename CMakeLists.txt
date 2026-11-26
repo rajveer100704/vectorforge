@@ -14,7 +14,12 @@ add_library(vectorforge
     src/vamana_index.cpp
     src/disk_vamana_index.cpp
     src/segment.cpp
+    src/distance_kernels.cpp
+    src/vamana_builder.cpp
+    src/vecs_file.cpp
 )
+find_package(Threads REQUIRED)
+target_link_libraries(vectorforge PUBLIC Threads::Threads)
 target_include_directories(vectorforge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(vectorforge PUBLIC cxx_std_20)
 
@@ -46,6 +51,8 @@ if(VECTORFORGE_BUILD_BENCHMARKS)
     target_link_libraries(vectorforge_pq_disk_bench PRIVATE vectorforge)
     add_executable(vectorforge_segment_bench benchmarks/segment_bench.cpp)
     target_link_libraries(vectorforge_segment_bench PRIVATE vectorforge)
+    add_executable(vectorforge_vamana_compare benchmarks/vamana_compare_bench.cpp)
+    target_link_libraries(vectorforge_vamana_compare PRIVATE vectorforge)
 endif()
 
 if(VECTORFORGE_BUILD_TESTS)

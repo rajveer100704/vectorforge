@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vectorforge/types.hpp"
+#include "vectorforge/vamana_builder.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -9,13 +10,20 @@
 
 namespace vectorforge {
 
-// In-memory Vamana-style graph ANN prototype.
+enum class GraphBuildAlgorithm : std::uint32_t {
+    // v0.10 builder: connected ring + random edges refined with 2-hop
+    // candidates. Kept for comparison and backward compatibility.
+    legacy_refinement = 0,
+    // Vamana: greedy-search insertion, robust pruning, reverse edges
+    // (see vamana_builder.hpp).
+    vamana = 1
+};
+
+// In-memory graph ANN index with best-first beam search.
 //
-// The builder starts from a connected random graph, refines neighborhoods
-// using 2-hop candidates, and applies alpha-based robust pruning. Search uses
-// best-first beam traversal. This is intentionally a Vamana-inspired research
-// implementation; it is not the full DiskANN implementation and is not yet
-// disk-backed.
+// build() runs the v0.10 legacy refinement builder (still the default).
+// build_vamana() runs the Vamana builder. Both produce the same in-memory
+// representation, so search() and DiskVamanaIndex::save() work with either.
 class VamanaIndex {
 public:
     explicit VamanaIndex(std::size_t dimension,
@@ -29,6 +37,20 @@ public:
                std::size_t refinement_passes = 2,
                std::uint32_t seed = 42);
 
+    // Build with the Vamana algorithm. params.max_degree must be 0 (use this
+    // index's max_degree) or equal to max_degree(). The estimate checked
+    // against params.memory_budget_bytes includes this index's own copy of
+    // the vectors but not the caller's input buffer.
+    void build_vamana(std::span<const std::uint64_t> ids,
+                      std::span<const float> flattened_vectors,
+                      VamanaBuildParams params = {},
+                      VamanaBuildReport* report = nullptr);
+
+    // Estimated peak bytes of build_vamana() for `rows` vectors, including the
+    // index's retained vectors/IDs/graph but excluding the caller's input.
+    [[nodiscard]] std::uint64_t estimate_vamana_build_bytes(std::size_t rows,
+                                                            const VamanaBuildParams& params) const;
+
     [[nodiscard]] std::vector<SearchResult> search(
         std::span<const float> query,
         std::size_t top_k,
@@ -40,11 +62,17 @@ public:
     [[nodiscard]] std::size_t max_degree() const noexcept { return max_degree_; }
     [[nodiscard]] std::size_t entrypoint() const noexcept { return entrypoint_; }
     [[nodiscard]] double average_degree() const noexcept;
+    [[nodiscard]] GraphBuildAlgorithm build_algorithm() const noexcept { return algorithm_; }
+    // Reachability from the entry point and degree statistics of the built graph.
+    [[nodiscard]] GraphConnectivity connectivity() const;
 
 private:
     friend class DiskVamanaIndex;
 
     void validate_vector(std::span<const float> vector) const;
+    // Validates and stores IDs/vectors (normalizing for cosine); resets graph state.
+    void prepare_rows(std::span<const std::uint64_t> ids, std::span<const float> flattened_vectors);
+    [[nodiscard]] std::size_t mean_closest_row() const;
     [[nodiscard]] float distance_rows(std::size_t lhs, std::size_t rhs) const;
     [[nodiscard]] float distance_query(std::span<const float> query,
                                        std::size_t row,
@@ -59,6 +87,7 @@ private:
     Metric metric_;
     std::size_t max_degree_;
     bool built_{false};
+    GraphBuildAlgorithm algorithm_{GraphBuildAlgorithm::legacy_refinement};
     std::size_t entrypoint_{0};
     std::vector<std::uint64_t> ids_;
     std::vector<float> vectors_; // Contiguous row-major; normalized for cosine.

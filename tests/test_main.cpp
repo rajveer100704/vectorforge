@@ -5,6 +5,9 @@
 #include "vectorforge/product_quantizer.hpp"
 #include "vectorforge/segment.hpp"
 #include "vectorforge/vamana_index.hpp"
+#include "vectorforge/distance_kernels.hpp"
+#include "vectorforge/vamana_builder.hpp"
+#include "vectorforge/vecs_file.hpp"
 
 #include <array>
 #include <cmath>
@@ -18,6 +21,8 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <algorithm>
+#include <unistd.h>
 
 namespace {
 int failures = 0;
@@ -454,10 +459,307 @@ void test_persistence() {
     std::filesystem::remove(corrupt_path);
     std::filesystem::remove(path);
 }
+
+std::filesystem::path unique_temp(const std::string& name) {
+    return std::filesystem::temp_directory_path() /
+        ("vectorforge-" + std::to_string(::getpid()) + "-" + name);
+}
+
+// Deterministic Gaussian-mixture dataset (clustered, closer to real embeddings
+// than i.i.d. noise).
+std::vector<float> clustered_vectors(std::size_t rows, std::size_t dimension, std::size_t clusters,
+                                     std::uint32_t seed) {
+    std::mt19937 generator(seed);
+    std::normal_distribution<float> unit(0.0F, 1.0F);
+    std::vector<float> centers(clusters * dimension);
+    for (auto& value : centers) value = unit(generator) * 4.0F;
+    std::vector<float> vectors(rows * dimension);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const std::size_t cluster = row % clusters;
+        for (std::size_t d = 0; d < dimension; ++d) {
+            vectors[row * dimension + d] = centers[cluster * dimension + d] + unit(generator);
+        }
+    }
+    return vectors;
+}
+
+double recall_at_k(const vectorforge::VamanaIndex& graph, const vectorforge::FlatIndex& exact,
+                   const std::vector<float>& queries, std::size_t dimension, std::size_t k,
+                   std::size_t search_list) {
+    const std::size_t count = queries.size() / dimension;
+    double total = 0.0;
+    for (std::size_t q = 0; q < count; ++q) {
+        const std::span<const float> query(queries.data() + q * dimension, dimension);
+        const auto truth = exact.search(query, k);
+        const auto approximate = graph.search(query, k, search_list);
+        std::size_t hits = 0;
+        for (const auto& result : approximate) {
+            for (const auto& expected : truth) {
+                if (expected.id == result.id) { ++hits; break; }
+            }
+        }
+        total += static_cast<double>(hits) / static_cast<double>(k);
+    }
+    return total / static_cast<double>(count);
+}
+
+void test_distance_kernels() {
+    std::mt19937 generator(5);
+    std::uniform_real_distribution<float> uniform(-3.0F, 3.0F);
+    bool accurate = true;
+    for (std::size_t dimension = 1; dimension <= 77; ++dimension) {
+        std::vector<float> a(dimension), b(dimension);
+        for (std::size_t d = 0; d < dimension; ++d) { a[d] = uniform(generator); b[d] = uniform(generator); }
+        double l2_reference = 0.0, dot_reference = 0.0;
+        for (std::size_t d = 0; d < dimension; ++d) {
+            const double delta = static_cast<double>(a[d]) - static_cast<double>(b[d]);
+            l2_reference += delta * delta;
+            dot_reference += static_cast<double>(a[d]) * static_cast<double>(b[d]);
+        }
+        const double l2 = vectorforge::kernels::l2_squared(a.data(), b.data(), dimension);
+        const double dot = vectorforge::kernels::dot(a.data(), b.data(), dimension);
+        const double scale = 1e-5 * static_cast<double>(dimension) * 9.0;
+        if (std::abs(l2 - l2_reference) > scale + 1e-5 * l2_reference ||
+            std::abs(dot - dot_reference) > scale) {
+            accurate = false;
+        }
+    }
+    check(accurate, "SIMD distance kernels match double-precision reference for dimensions 1..77");
+    const auto kernel = vectorforge::kernels::active_kernel();
+    check(kernel == "avx2-fma" || kernel == "scalar", "distance kernel dispatch reports a known implementation");
+}
+
+void test_graph_analysis() {
+    // 0 -> 1 -> 2, 3 isolated with a self loop, 1 has a duplicate edge.
+    const std::vector<std::vector<std::uint32_t>> adjacency{{1}, {2, 2}, {}, {3}};
+    const auto stats = vectorforge::analyze_graph(adjacency.size(), 0,
+        [&](std::size_t row) -> const std::vector<std::uint32_t>& { return adjacency[row]; });
+    check(stats.reachable == 3 && !stats.fully_reachable(), "graph analysis counts nodes reachable from the entry");
+    check(stats.self_loops == 1 && stats.duplicate_edges == 1 && !stats.well_formed(),
+          "graph analysis detects self loops and duplicate edges");
+    check(stats.zero_in_degree == 1 && stats.max_out_degree == 2 && stats.min_out_degree == 0,
+          "graph analysis reports in/out degree statistics");
+}
+
+void test_vamana_builder() {
+    using vectorforge::Metric;
+    constexpr std::size_t rows = 4000;
+    constexpr std::size_t dimension = 16;
+    // Queries are drawn from the same mixture (same seed) but are not indexed.
+    auto vectors = clustered_vectors(rows + 100, dimension, 24, 1234);
+    const std::vector<float> queries(vectors.begin() + static_cast<std::ptrdiff_t>(rows * dimension), vectors.end());
+    vectors.resize(rows * dimension);
+    std::vector<std::uint64_t> ids(rows);
+    for (std::size_t row = 0; row < rows; ++row) ids[row] = 900'000 + row * 7;
+
+    vectorforge::FlatIndex exact(dimension, Metric::l2);
+    exact.insert_batch(ids, vectors);
+
+    vectorforge::VamanaIndex vamana(dimension, Metric::l2, 16);
+    vectorforge::VamanaBuildParams params;
+    params.max_degree = 16;
+    params.build_list = 40;
+    params.threads = 4;
+    vectorforge::VamanaBuildReport report;
+    vamana.build_vamana(ids, vectors, params, &report);
+    const auto stats = vamana.connectivity();
+    check(vamana.built() && vamana.build_algorithm() == vectorforge::GraphBuildAlgorithm::vamana,
+          "Vamana builder produces a built index tagged with its algorithm");
+    check(stats.fully_reachable() && stats.well_formed() && stats.max_out_degree <= 16,
+          "Vamana graph is fully reachable, well formed and respects max_degree");
+    check(report.connectivity.reachable == rows && report.pass_seconds.size() == 2 && report.distance_computations > 0,
+          "Vamana build report records connectivity, passes and work");
+
+    // Non-exhaustive beams: these exercise approximation quality (beam << rows).
+    const double vamana_recall = recall_at_k(vamana, exact, queries, dimension, 10, 32);
+    check(vamana_recall >= 0.95, "Vamana recall@10 at L=32 is at least 0.95 on clustered data (got " +
+                                 std::to_string(vamana_recall) + ")");
+
+    vectorforge::VamanaIndex legacy(dimension, Metric::l2, 16);
+    legacy.build(ids, vectors, 40, 1.2F, 2, 42);
+    const double legacy_recall = recall_at_k(legacy, exact, queries, dimension, 10, 32);
+    check(legacy.build_algorithm() == vectorforge::GraphBuildAlgorithm::legacy_refinement,
+          "legacy builder remains selectable");
+    check(vamana_recall >= legacy_recall, "Vamana recall is not below the legacy builder at equal R/L (" +
+                                          std::to_string(vamana_recall) + " vs " + std::to_string(legacy_recall) + ")");
+
+    // Exhaustive beam on the Vamana graph equals exact search.
+    const std::span<const float> query(queries.data(), dimension);
+    const auto truth = exact.search(query, 10);
+    const auto full = vamana.search(query, 10, rows);
+    bool exact_match = truth.size() == full.size();
+    for (std::size_t i = 0; exact_match && i < truth.size(); ++i) {
+        exact_match = truth[i].id == full[i].id && std::abs(truth[i].distance - full[i].distance) < 1e-3F;
+    }
+    check(exact_match, "exhaustive beam over a Vamana graph matches exact search");
+
+    // Determinism: identical adjacency for 1 and 4 threads.
+    const vectorforge::VectorView view{vectors.data(), rows, dimension, Metric::l2, {}};
+    const std::size_t entry = vectorforge::approximate_medoid(view, 1);
+    check(entry == vectorforge::approximate_medoid(view, 4), "medoid selection is independent of thread count");
+    vectorforge::VamanaBuildParams single = params;
+    single.threads = 1;
+    const auto graph_single = vectorforge::build_vamana_graph(view, entry, single);
+    const auto graph_parallel = vectorforge::build_vamana_graph(view, entry, params);
+    bool identical = graph_single.rows() == graph_parallel.rows();
+    for (std::size_t row = 0; identical && row < rows; ++row) {
+        const auto a = graph_single.neighbors(row);
+        const auto b = graph_parallel.neighbors(row);
+        identical = std::equal(a.begin(), a.end(), b.begin(), b.end());
+    }
+    check(identical, "Vamana construction is deterministic across thread counts");
+
+    // Persisted Vamana graph searches identically from disk.
+    const auto path = unique_temp("vamana.vfidx");
+    vectorforge::DiskVamanaIndex::save(vamana, path);
+    {
+        auto disk = vectorforge::DiskVamanaIndex::open(path, 2);
+        disk.validate_full();
+        const auto from_disk = disk.search(query, 10, 32);
+        const auto in_memory = vamana.search(query, 10, 32);
+        bool same = from_disk.size() == in_memory.size();
+        for (std::size_t i = 0; same && i < from_disk.size(); ++i) same = from_disk[i].id == in_memory[i].id;
+        check(same, "Vamana graph persists to the disk index and searches identically");
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+
+    // Parameter validation and memory budget.
+    check_throws([&] {
+        vectorforge::VamanaBuildParams bad;
+        bad.alpha = 0.9F;
+        vectorforge::VamanaIndex index(dimension, Metric::l2, 16);
+        index.build_vamana(ids, vectors, bad);
+    }, "Vamana builder rejects alpha below 1");
+    check_throws([&] {
+        vectorforge::VamanaBuildParams bad;
+        bad.build_list = 8;
+        vectorforge::VamanaIndex index(dimension, Metric::l2, 16);
+        index.build_vamana(ids, vectors, bad);
+    }, "Vamana builder rejects build_list below max_degree");
+    check_throws([&] {
+        vectorforge::VamanaBuildParams bad;
+        bad.max_degree = 24;
+        vectorforge::VamanaIndex index(dimension, Metric::l2, 16);
+        index.build_vamana(ids, vectors, bad);
+    }, "Vamana builder rejects a max_degree that differs from the index");
+    {
+        vectorforge::VamanaBuildParams tight;
+        tight.memory_budget_bytes = 1024;
+        vectorforge::VamanaIndex index(dimension, Metric::l2, 16);
+        bool budget_enforced = false;
+        try { index.build_vamana(ids, vectors, tight); } catch (const std::length_error&) { budget_enforced = true; }
+        check(budget_enforced && !index.built(), "Vamana builder enforces the memory budget before allocating");
+        check(index.estimate_vamana_build_bytes(rows, params) > rows * dimension * sizeof(float),
+              "Vamana memory estimate covers at least the retained vectors");
+    }
+}
+
+void test_vamana_edge_cases() {
+    using vectorforge::Metric;
+    // Tiny datasets, including fewer rows than max_degree.
+    for (std::size_t rows : {1U, 2U, 3U, 9U}) {
+        std::vector<std::uint64_t> ids(rows);
+        std::vector<float> vectors(rows * 4);
+        for (std::size_t row = 0; row < rows; ++row) {
+            ids[row] = row + 1;
+            for (std::size_t d = 0; d < 4; ++d) vectors[row * 4 + d] = static_cast<float>(row * 4 + d);
+        }
+        vectorforge::VamanaIndex index(4, Metric::l2, 8);
+        vectorforge::VamanaBuildParams params;
+        params.build_list = 8;
+        index.build_vamana(ids, vectors, params);
+        const auto stats = index.connectivity();
+        const auto results = index.search(std::span<const float>(vectors.data(), 4), rows, 8);
+        check(stats.fully_reachable() && stats.well_formed() && results.size() == rows,
+              "Vamana handles a " + std::to_string(rows) + "-row dataset");
+    }
+
+    // Many exact duplicates plus cosine zero vectors.
+    constexpr std::size_t rows = 1500;
+    constexpr std::size_t dimension = 8;
+    auto vectors = clustered_vectors(rows, dimension, 6, 77);
+    for (std::size_t row = 0; row < 400; ++row) {
+        std::copy_n(vectors.begin(), dimension, vectors.begin() + static_cast<std::ptrdiff_t>(row * dimension));
+    }
+    for (std::size_t row = 400; row < 410; ++row) {
+        std::fill_n(vectors.begin() + static_cast<std::ptrdiff_t>(row * dimension), dimension, 0.0F);
+    }
+    std::vector<std::uint64_t> ids(rows);
+    for (std::size_t row = 0; row < rows; ++row) ids[row] = row;
+    for (const Metric metric : {Metric::l2, Metric::cosine}) {
+        vectorforge::VamanaIndex index(dimension, metric, 12);
+        vectorforge::VamanaBuildParams params;
+        params.build_list = 32;
+        index.build_vamana(ids, vectors, params);
+        const auto stats = index.connectivity();
+        check(stats.fully_reachable() && stats.well_formed(),
+              std::string("Vamana graph with 400 duplicates and zero vectors is connected (") +
+              std::string(vectorforge::metric_name(metric)) + ")");
+        vectorforge::FlatIndex exact(dimension, metric);
+        exact.insert_batch(ids, vectors);
+        const std::span<const float> query(vectors.data() + 700 * dimension, dimension);
+        const auto truth = exact.search(query, 5);
+        const auto full = index.search(query, 5, rows);
+        bool distances_match = truth.size() == full.size();
+        for (std::size_t i = 0; distances_match && i < truth.size(); ++i) {
+            distances_match = std::abs(truth[i].distance - full[i].distance) < 1e-3F;
+        }
+        check(distances_match, "exhaustive search over duplicate-heavy Vamana graph returns exact distances");
+    }
+}
+
+void test_vecs_file() {
+    const auto fvecs = unique_temp("sample.fvecs");
+    const auto ivecs = unique_temp("sample.ivecs");
+    const auto bvecs = unique_temp("sample.bvecs");
+    {
+        std::ofstream f(fvecs, std::ios::binary), i(ivecs, std::ios::binary), b(bvecs, std::ios::binary);
+        const std::int32_t dim = 3;
+        for (int row = 0; row < 4; ++row) {
+            const float fv[3]{static_cast<float>(row), 0.5F, -1.0F};
+            const std::int32_t iv[3]{row, row * 10, -row};
+            const std::uint8_t bv[3]{static_cast<std::uint8_t>(row), 200, 255};
+            f.write(reinterpret_cast<const char*>(&dim), 4); f.write(reinterpret_cast<const char*>(fv), 12);
+            i.write(reinterpret_cast<const char*>(&dim), 4); i.write(reinterpret_cast<const char*>(iv), 12);
+            b.write(reinterpret_cast<const char*>(&dim), 4); b.write(reinterpret_cast<const char*>(bv), 3);
+        }
+    }
+    const auto f = vectorforge::VecsFile::open(fvecs);
+    f.validate_headers();
+    std::vector<float> out(2 * 3);
+    f.read_rows(2, 2, out);
+    check(f.rows() == 4 && f.dimension() == 3 && out[0] == 2.0F && out[3] == 3.0F && out[5] == -1.0F,
+          "fvecs reader decodes rows by mmap");
+    const auto i = vectorforge::VecsFile::open(ivecs);
+    check(i.int_row(3)[1] == 30 && i.int_row(3)[2] == -3, "ivecs reader exposes integer rows");
+    const auto b = vectorforge::VecsFile::open(bvecs);
+    std::vector<float> bout(3);
+    b.read_rows(1, 1, bout);
+    check(b.rows() == 4 && bout[0] == 1.0F && bout[1] == 200.0F && bout[2] == 255.0F, "bvecs reader widens bytes to float");
+    check_throws([&] { f.read_rows(3, 2, out); }, "vecs reader rejects out-of-range row ranges");
+
+    // Truncated file and inconsistent header are both detected.
+    std::filesystem::resize_file(fvecs, 4 * 16 - 5);
+    check_throws([&] { (void)vectorforge::VecsFile::open(fvecs); }, "vecs reader rejects a truncated file");
+    {
+        std::fstream patch(ivecs, std::ios::binary | std::ios::in | std::ios::out);
+        patch.seekp(16 * 2);
+        const std::int32_t wrong = 7;
+        patch.write(reinterpret_cast<const char*>(&wrong), 4);
+    }
+    const auto corrupt = vectorforge::VecsFile::open(ivecs);
+    check_throws([&] { corrupt.validate_headers(); }, "vecs header validation detects an inconsistent record");
+    std::error_code ignored;
+    std::filesystem::remove(fvecs, ignored);
+    std::filesystem::remove(ivecs, ignored);
+    std::filesystem::remove(bvecs, ignored);
+}
 }
 int main() {
     test_distances(); test_cosine_search_and_ties(); test_l2_search(); test_validation_and_batch();
     test_product_quantizer(); test_ivf_pq_index(); test_vamana_graph_index(); test_disk_vamana_index(); test_streaming_segment(); test_persistence();
+    test_distance_kernels(); test_graph_analysis(); test_vamana_builder(); test_vamana_edge_cases(); test_vecs_file();
     if (failures != 0) { std::cerr << failures << " test(s) failed\n"; return 1; }
     std::cout << "All VectorForge tests passed.\n";
     return 0;

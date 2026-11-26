@@ -22,3 +22,6 @@
 
 # Benchmark outputs
 /benchmarks/results/
+
+# Downloaded benchmark datasets (never committed)
+/data/

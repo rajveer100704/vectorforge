@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased (v0.12.0 development)
+
+### M1 — Vamana graph builder
+
+- Added `VamanaIndex::build_vamana()` and the standalone `build_vamana_graph()` (`vamana_builder.hpp`). Construction uses greedy-search insertion, DiskANN RobustPrune with progressive alpha, reverse-edge maintenance, a medoid entry point, and two passes (alpha = 1, then the configured alpha).
+- Construction is batch-synchronous and parallel. Its output is identical for any thread count, and the insertion order is drawn from a portable SplitMix64 shuffle.
+- Added connectivity validation (`analyze_graph`, `VamanaIndex::connectivity()`) and an add-only reachability repair pass.
+- Added memory estimation (`estimate_vamana_build_bytes`) and an optional hard memory budget that is checked before any allocation.
+- Added AVX2/FMA distance kernels with runtime dispatch and a scalar fallback (`distance_kernels.hpp`). Setting `VECTORFORGE_DISABLE_SIMD=1` forces the scalar path.
+- Added `VecsFile`, a memory-mapped, integrity-checked reader for fvecs/ivecs/bvecs datasets.
+- Added `vectorforge_vamana_compare` and `benchmarks/scripts/run_m1_sift.sh`, which produce reproducible SIFT1M comparisons as JSON lines.
+- The legacy builder (`VamanaIndex::build()`) is unchanged. On a fixed dataset it produces byte-identical output to v0.10.0, and it remains the default until the M1 evidence gate is reviewed.
+- Tests: kernel accuracy, graph analysis, recall at non-exhaustive beams, identical output across thread counts, tiny, duplicate-heavy and zero-vector datasets, disk round-trip, memory-budget enforcement, and vecs-reader integrity.
+
 ## 0.10.0
 
 - Added streaming immutable vector segments (`.vfseg`) with bounded staging buffers.

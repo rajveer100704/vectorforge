@@ -168,12 +168,8 @@ std::vector<std::uint32_t> VamanaIndex::robust_prune(
     return selected;
 }
 
-void VamanaIndex::build(std::span<const std::uint64_t> ids,
-                        std::span<const float> flattened_vectors,
-                        std::size_t build_list,
-                        float alpha,
-                        std::size_t refinement_passes,
-                        std::uint32_t seed) {
+void VamanaIndex::prepare_rows(std::span<const std::uint64_t> ids,
+                               std::span<const float> flattened_vectors) {
     if (ids.empty()) throw std::invalid_argument("cannot build graph from an empty dataset");
     if (ids.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
         throw std::invalid_argument("this in-memory graph prototype supports at most UINT32_MAX rows");
@@ -181,15 +177,6 @@ void VamanaIndex::build(std::span<const std::uint64_t> ids,
     if (dimension_ > std::numeric_limits<std::size_t>::max() / ids.size() ||
         flattened_vectors.size() != ids.size() * dimension_) {
         throw std::invalid_argument("flattened vector buffer size must equal ids * dimension");
-    }
-    if (build_list < max_degree_) {
-        throw std::invalid_argument("build_list must be greater than or equal to max_degree");
-    }
-    if (!std::isfinite(alpha) || alpha < 1.0F) {
-        throw std::invalid_argument("alpha must be finite and at least 1.0");
-    }
-    if (refinement_passes == 0 || refinement_passes > 10) {
-        throw std::invalid_argument("refinement_passes must be between 1 and 10");
     }
 
     std::unordered_set<std::uint64_t> unique_ids;
@@ -229,11 +216,13 @@ void VamanaIndex::build(std::span<const std::uint64_t> ids,
     vectors_ = std::move(new_vectors);
     norms_ = std::move(new_norms);
     built_ = false;
-    const std::size_t rows = ids_.size();
-    const std::size_t degree = std::min(max_degree_, rows > 1 ? rows - 1 : 0);
-    graph_.assign(rows, {});
+    graph_.clear();
+    entrypoint_ = 0;
+}
 
-    // Choose a deterministic medoid approximation: closest row to the mean.
+std::size_t VamanaIndex::mean_closest_row() const {
+    // Deterministic medoid approximation: closest row to the mean.
+    const std::size_t rows = ids_.size();
     std::vector<double> mean(dimension_, 0.0);
     for (std::size_t row = 0; row < rows; ++row) {
         const float* vector = vectors_.data() + row * dimension_;
@@ -241,7 +230,7 @@ void VamanaIndex::build(std::span<const std::uint64_t> ids,
     }
     for (double& value : mean) value /= static_cast<double>(rows);
     double best_center_distance = std::numeric_limits<double>::infinity();
-    entrypoint_ = 0;
+    std::size_t best = 0;
     for (std::size_t row = 0; row < rows; ++row) {
         const float* vector = vectors_.data() + row * dimension_;
         double distance = 0.0;
@@ -251,9 +240,34 @@ void VamanaIndex::build(std::span<const std::uint64_t> ids,
         }
         if (distance < best_center_distance) {
             best_center_distance = distance;
-            entrypoint_ = row;
+            best = row;
         }
     }
+    return best;
+}
+
+void VamanaIndex::build(std::span<const std::uint64_t> ids,
+                        std::span<const float> flattened_vectors,
+                        std::size_t build_list,
+                        float alpha,
+                        std::size_t refinement_passes,
+                        std::uint32_t seed) {
+    if (build_list < max_degree_) {
+        throw std::invalid_argument("build_list must be greater than or equal to max_degree");
+    }
+    if (!std::isfinite(alpha) || alpha < 1.0F) {
+        throw std::invalid_argument("alpha must be finite and at least 1.0");
+    }
+    if (refinement_passes == 0 || refinement_passes > 10) {
+        throw std::invalid_argument("refinement_passes must be between 1 and 10");
+    }
+    prepare_rows(ids, flattened_vectors);
+    algorithm_ = GraphBuildAlgorithm::legacy_refinement;
+
+    const std::size_t rows = ids_.size();
+    const std::size_t degree = std::min(max_degree_, rows > 1 ? rows - 1 : 0);
+    graph_.assign(rows, {});
+    entrypoint_ = mean_closest_row();
 
     if (rows == 1) {
         graph_[0].clear();
@@ -395,6 +409,80 @@ std::vector<SearchResult> VamanaIndex::search(std::span<const float> query,
         results.push_back(SearchResult{ids_[ordered[i].row], ordered[i].distance});
     }
     return results;
+}
+
+std::uint64_t VamanaIndex::estimate_vamana_build_bytes(std::size_t rows,
+                                                       const VamanaBuildParams& params) const {
+    VamanaBuildParams effective = params;
+    if (effective.max_degree == 0) effective.max_degree = max_degree_;
+    const std::uint64_t n = rows;
+    const std::uint64_t retained = n * sizeof(std::uint64_t) +                  // IDs
+                                   n * dimension_ * sizeof(float) +            // normalized vectors
+                                   n * sizeof(float);                          // norms
+    const std::uint64_t validation = n * 48U;                                  // unordered_set of IDs (transient)
+    const std::uint64_t nested_graph = n * (sizeof(std::vector<std::uint32_t>) +
+                                            effective.max_degree * sizeof(std::uint32_t));
+    return retained + std::max(validation,
+        vectorforge::estimate_vamana_build_bytes(rows, dimension_, effective) + nested_graph);
+}
+
+void VamanaIndex::build_vamana(std::span<const std::uint64_t> ids,
+                               std::span<const float> flattened_vectors,
+                               VamanaBuildParams params,
+                               VamanaBuildReport* report) {
+    if (params.max_degree == 0) params.max_degree = max_degree_;
+    if (params.max_degree != max_degree_) {
+        throw std::invalid_argument("VamanaBuildParams::max_degree must be 0 or equal the index max_degree");
+    }
+    if (params.memory_budget_bytes != 0) {
+        const std::uint64_t estimate = estimate_vamana_build_bytes(ids.size(), params);
+        if (estimate > params.memory_budget_bytes) {
+            throw std::length_error("Vamana build estimate exceeds memory budget");
+        }
+        // The builder's own check would count only its share; the index-level
+        // estimate above is authoritative.
+        params.memory_budget_bytes = 0;
+    }
+    prepare_rows(ids, flattened_vectors);
+    algorithm_ = GraphBuildAlgorithm::vamana;
+    const std::size_t rows = ids_.size();
+
+    std::vector<std::uint8_t> zero_flags;
+    if (metric_ == Metric::cosine) {
+        zero_flags.resize(rows);
+        bool any_zero = false;
+        for (std::size_t row = 0; row < rows; ++row) {
+            zero_flags[row] = norms_[row] == 0.0F ? 1 : 0;
+            any_zero = any_zero || zero_flags[row] != 0;
+        }
+        if (!any_zero) zero_flags.clear();
+    }
+
+    entrypoint_ = mean_closest_row();
+    if (rows == 1) {
+        graph_.assign(1, {});
+        built_ = true;
+        if (report != nullptr) {
+            *report = VamanaBuildReport{};
+            report->connectivity = connectivity();
+        }
+        return;
+    }
+
+    const VectorView view{vectors_.data(), rows, dimension_, metric_, zero_flags};
+    FlatGraph flat = build_vamana_graph(view, entrypoint_, params, report);
+    graph_.assign(rows, {});
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto neighbors = flat.neighbors(row);
+        graph_[row].assign(neighbors.begin(), neighbors.end());
+    }
+    built_ = true;
+}
+
+GraphConnectivity VamanaIndex::connectivity() const {
+    if (!built_) throw std::logic_error("Vamana graph must be built before connectivity analysis");
+    return analyze_graph(graph_.size(), entrypoint_,
+                         [this](std::size_t row) -> const std::vector<std::uint32_t>& { return graph_[row]; });
 }
 
 double VamanaIndex::average_degree() const noexcept {
