@@ -110,6 +110,11 @@ struct VectorView {
     std::span<const std::uint8_t> zero_vector{};
 };
 
+// Distance used by the Vamana builder (FP32 kernels). For cosine, inputs must
+// be L2-normalized; zero flags mark original zero vectors.
+[[nodiscard]] float vamana_distance(Metric metric, const float* a, bool a_zero,
+                                    const float* b, bool b_zero, std::size_t dimension) noexcept;
+
 // Row closest to the arithmetic mean (deterministic medoid approximation).
 [[nodiscard]] std::size_t approximate_medoid(const VectorView& vectors, std::size_t threads = 0);
 

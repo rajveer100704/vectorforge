@@ -8,6 +8,12 @@
 #include "vectorforge/distance_kernels.hpp"
 #include "vectorforge/vamana_builder.hpp"
 #include "vectorforge/vecs_file.hpp"
+#include "vectorforge/io/crc32c.hpp"
+#include "vectorforge/io/file.hpp"
+#include "vectorforge/memory_budget.hpp"
+#include "vectorforge/out_of_core_builder.hpp"
+#include <csignal>
+#include <sys/wait.h>
 
 #include <array>
 #include <cmath>
@@ -846,12 +852,374 @@ void test_v010_compatibility() {
     check(segment.size() == 300 && segment.dimension() == 8 && segment.id(0) == 50'000 && segment.id(299) == 50'000 + 299 * 13,
           "v0.10 vector segment opens and validates");
 }
+
+std::string file_bytes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void test_io_primitives() {
+    const char* text = "123456789";
+    check(vectorforge::io::crc32c(0, text, 9) == 0xE3069283U, "CRC-32C matches the standard check value");
+    check(vectorforge::io::crc32c(vectorforge::io::crc32c(0, text, 4), text + 4, 5) == 0xE3069283U,
+          "CRC-32C can be computed incrementally");
+
+    const auto dir = unique_temp("io");
+    std::filesystem::create_directories(dir);
+    const auto target = dir / "published.bin";
+    {
+        vectorforge::io::BufferedWriter out(vectorforge::io::File::create_truncate(dir / "a.tmp"), 4096);
+        for (std::uint32_t i = 0; i < 5000; ++i) out.write_value(i);
+        const auto crc = out.finish(true);
+        vectorforge::io::publish_file(dir / "a.tmp", target, false);
+        const auto digest = vectorforge::io::digest_file(target);
+        check(digest.size == 20000 && digest.crc == crc, "buffered writer CRC equals the published file digest");
+    }
+    {
+        vectorforge::io::BufferedWriter out(vectorforge::io::File::create_truncate(dir / "b.tmp"), 4096);
+        out.write_value(std::uint32_t{7});
+        (void)out.finish(true);
+        check_throws([&] { vectorforge::io::publish_file(dir / "b.tmp", target, false); },
+                     "no-replace publication refuses to overwrite an existing file");
+        check(vectorforge::io::digest_file(target).size == 20000, "failed no-replace publication leaves the target intact");
+    }
+    vectorforge::io::BufferedReader reader(vectorforge::io::File::open_read(target), 4096);
+    std::uint32_t value = 0, expected = 0;
+    bool sequential = true;
+    while (reader.read_value(value)) sequential = sequential && value == expected++;
+    check(sequential && expected == 5000, "buffered reader returns the written sequence");
+    std::filesystem::remove_all(dir);
+
+    vectorforge::MemoryBudget budget(1000);
+    auto a = budget.reserve(600, "a");
+    bool exceeded = false;
+    try { auto b = budget.reserve(500, "b"); } catch (const vectorforge::MemoryBudgetExceeded&) { exceeded = true; }
+    check(exceeded && budget.reserved() == 600, "memory budget rejects over-limit reservations without side effects");
+    a.release();
+    auto c = budget.reserve(1000, "c");
+    check(budget.reserved() == 1000 && budget.peak() == 1000, "memory budget releases and tracks the peak");
+}
+
+struct SegmentDataset {
+    std::filesystem::path dir;
+    std::vector<std::filesystem::path> segments;
+    std::vector<std::uint64_t> ids;
+    std::vector<float> vectors;
+    std::size_t dimension = 0;
+};
+
+SegmentDataset make_segment_dataset(const std::string& name, std::size_t rows, std::size_t dimension,
+                                    vectorforge::Metric metric, std::size_t per_segment, std::uint32_t seed) {
+    SegmentDataset data;
+    data.dir = unique_temp(name);
+    std::filesystem::remove_all(data.dir);
+    std::filesystem::create_directories(data.dir);
+    data.dimension = dimension;
+    data.vectors = clustered_vectors(rows, dimension, 20, seed);
+    if (metric == vectorforge::Metric::cosine) {
+        for (std::size_t row = 3; row < rows; row += 997) {
+            std::fill_n(data.vectors.begin() + static_cast<std::ptrdiff_t>(row * dimension), dimension, 0.0F);
+        }
+    }
+    data.ids.resize(rows);
+    for (std::size_t row = 0; row < rows; ++row) data.ids[row] = 7'000'000 + row * 3;
+    for (std::size_t begin = 0, index = 0; begin < rows; begin += per_segment, ++index) {
+        const std::size_t count = std::min(per_segment, rows - begin);
+        const auto path = data.dir / ("seg-" + std::to_string(index) + ".vfseg");
+        vectorforge::VectorSegmentWriter writer(path, dimension, metric, 256);
+        writer.append(std::span<const std::uint64_t>(data.ids.data() + begin, count),
+                      std::span<const float>(data.vectors.data() + begin * dimension, count * dimension));
+        writer.finalize();
+        data.segments.push_back(path);
+    }
+    return data;
+}
+
+vectorforge::OutOfCoreBuildParams small_ooc_params(std::uint64_t budget) {
+    vectorforge::OutOfCoreBuildParams params;
+    params.graph.max_degree = 16;
+    params.graph.build_list = 32;
+    params.graph.threads = 2;
+    params.memory_budget_bytes = budget;
+    params.io_buffer_bytes = 64U << 10U;
+    params.read_chunk_rows = 512;
+    params.sample_rows = 4000;
+    return params;
+}
+
+void test_out_of_core_builder() {
+    using vectorforge::Metric;
+    constexpr std::size_t rows = 6000;
+    constexpr std::size_t dimension = 16;
+
+    // 1. Single partition (generous budget) is byte-identical to the in-memory
+    //    Vamana build saved with DiskVamanaIndex::save (cosine with zero vectors).
+    {
+        auto data = make_segment_dataset("ooc-single", rows, dimension, Metric::cosine, 2500, 31);
+        auto params = small_ooc_params(256ULL << 20U);
+        const auto output = data.dir / "ooc.vfidx";
+        const auto report = vectorforge::build_out_of_core_graph(data.segments, output, data.dir / "work", params);
+        vectorforge::VamanaIndex memory(dimension, Metric::cosine, 16);
+        vectorforge::VamanaBuildParams graph = params.graph;
+        memory.build_vamana(data.ids, data.vectors, graph);
+        const auto reference = data.dir / "memory.vfidx";
+        vectorforge::DiskVamanaIndex::save(memory, reference);
+        check(report.partitions == 1 && report.connectivity.fully_reachable(),
+              "out-of-core build with an ample budget uses a single partition");
+        check(file_bytes(output) == file_bytes(reference),
+              "single-partition out-of-core output is byte-identical to the in-memory Vamana build");
+        std::filesystem::remove_all(data.dir);
+    }
+
+    // 2. Constrained budget: several partitions, budget respected, good recall.
+    auto data = make_segment_dataset("ooc-multi", rows + 100, dimension, Metric::l2, 2500, 47);
+    const std::vector<float> queries(data.vectors.end() - static_cast<std::ptrdiff_t>(100 * dimension), data.vectors.end());
+    // Segments hold rows + 100 vectors; rebuild them without the query tail.
+    std::filesystem::remove_all(data.dir);
+    data.vectors.resize(rows * dimension);
+    data.ids.resize(rows);
+    std::filesystem::create_directories(data.dir);
+    data.segments.clear();
+    for (std::size_t begin = 0, index = 0; begin < rows; begin += 2500, ++index) {
+        const std::size_t count = std::min<std::size_t>(2500, rows - begin);
+        const auto path = data.dir / ("seg-" + std::to_string(index) + ".vfseg");
+        vectorforge::VectorSegmentWriter writer(path, dimension, Metric::l2, 256);
+        writer.append(std::span<const std::uint64_t>(data.ids.data() + begin, count),
+                      std::span<const float>(data.vectors.data() + begin * dimension, count * dimension));
+        writer.finalize();
+        data.segments.push_back(path);
+    }
+    constexpr std::uint64_t kBudget = 3ULL << 20U;
+    const auto params = small_ooc_params(kBudget);
+    const auto baseline = data.dir / "baseline.vfidx";
+    const auto report = vectorforge::build_out_of_core_graph(data.segments, baseline, data.dir / "work-baseline", params);
+    check(report.partitions >= 3 && report.overlap == 2 && report.multi_partition_rows > 0,
+          "constrained budget partitions the data with overlap (" + std::to_string(report.partitions) + " partitions)");
+    check(report.peak_reserved_bytes <= kBudget, "out-of-core reservations stay within the memory budget");
+    check(report.connectivity.fully_reachable(), "out-of-core graph is fully reachable from its entry point");
+    std::size_t shard_total = 0;
+    for (const auto count : report.shard_rows) {
+        shard_total += count;
+        check(count <= report.max_shard_rows, "every partition respects the planned capacity");
+    }
+    check(shard_total >= rows, "every row is assigned to at least one partition");
+    {
+        auto disk = vectorforge::DiskVamanaIndex::open(baseline, 1);
+        disk.validate_full();
+        vectorforge::FlatIndex exact(dimension, Metric::l2);
+        exact.insert_batch(data.ids, data.vectors);
+        vectorforge::VamanaIndex memory(dimension, Metric::l2, 16);
+        vectorforge::VamanaBuildParams graph = params.graph;
+        memory.build_vamana(data.ids, data.vectors, graph);
+        double ooc_recall = 0.0;
+        for (std::size_t q = 0; q < 100; ++q) {
+            const std::span<const float> query(queries.data() + q * dimension, dimension);
+            const auto truth = exact.search(query, 10);
+            for (const auto& result : disk.search(query, 10, 32)) {
+                for (const auto& expected : truth) if (expected.id == result.id) ooc_recall += 0.001;
+            }
+        }
+        const double memory_recall = recall_at_k(memory, exact, queries, dimension, 10, 32);
+        check(ooc_recall >= memory_recall - 0.03, "out-of-core recall@10 is within 3 points of in-memory (" +
+              std::to_string(ooc_recall) + " vs " + std::to_string(memory_recall) + ")");
+    }
+    const std::string baseline_bytes = file_bytes(baseline);
+
+    // 3. Thread-count independence.
+    {
+        auto single = params;
+        single.graph.threads = 1;
+        const auto out = data.dir / "threads1.vfidx";
+        (void)vectorforge::build_out_of_core_graph(data.segments, out, data.dir / "work-t1", single);
+        check(file_bytes(out) == baseline_bytes, "out-of-core output is identical with 1 and 2 threads");
+    }
+
+    // 4. Interruption at every checkpoint, then resume: byte-identical output.
+    std::vector<std::string> checkpoints{"plan", "centroids", "assign", "entry", "shard:0",
+                                         "shard:" + std::to_string(report.partitions - 1),
+                                         "merge", "connectivity", "output"};
+    bool all_identical = true;
+    bool all_resumed = true;
+    for (const auto& stop_at : checkpoints) {
+        const auto work = data.dir / ("work-" + std::to_string(std::hash<std::string>{}(stop_at)));
+        const auto out = data.dir / "resumed.vfidx";
+        std::filesystem::remove(out);
+        bool interrupted = false;
+        try {
+            (void)vectorforge::build_out_of_core_graph(data.segments, out, work, params, [&](const std::string& name) {
+                if (name == stop_at) throw std::runtime_error("simulated interruption");
+            });
+        } catch (const std::runtime_error&) {
+            interrupted = true;
+        }
+        // Leave a stale temporary behind as a crash would.
+        { std::ofstream stale(work / "vectors.bin.tmp"); stale << "garbage"; }
+        const auto resumed = vectorforge::build_out_of_core_graph(data.segments, out, work, params);
+        all_identical = all_identical && interrupted && file_bytes(out) == baseline_bytes;
+        all_resumed = all_resumed && resumed.resumed &&
+                      std::find(resumed.skipped_checkpoints.begin(), resumed.skipped_checkpoints.end(), stop_at) !=
+                          resumed.skipped_checkpoints.end();
+        all_resumed = all_resumed && !std::filesystem::exists(work / "vectors.bin.tmp");
+    }
+    check(all_identical, "builds interrupted at every checkpoint resume to byte-identical output");
+    check(all_resumed, "resumed builds skip completed checkpoints and discard stale temporaries");
+
+    // 5. Corrupted artifact is detected on resume and rebuilt.
+    {
+        const auto work = data.dir / "work-corrupt";
+        const auto out = data.dir / "corrupt.vfidx";
+        auto keep = params;
+        keep.keep_work_files = true;
+        try {
+            (void)vectorforge::build_out_of_core_graph(data.segments, out, work, keep, [](const std::string& name) {
+                if (name == "merge") throw std::runtime_error("stop");
+            });
+        } catch (const std::runtime_error&) {}
+        {
+            std::fstream shard(work / "shard-1.adj", std::ios::binary | std::ios::in | std::ios::out);
+            shard.seekp(40);
+            const char flip = 0x55;
+            shard.write(&flip, 1);
+        }
+        (void)vectorforge::build_out_of_core_graph(data.segments, out, work, keep);
+        check(file_bytes(out) == baseline_bytes, "a corrupted intermediate artifact is detected and rebuilt on resume");
+    }
+
+    // 6. Process killed at random points (SIGKILL), then resumed.
+    {
+        const auto work = data.dir / "work-kill";
+        const auto out = data.dir / "killed.vfidx";
+        std::mt19937 generator(99);
+        std::uniform_int_distribution<int> delay_us(500, 60'000);
+        int kills = 0;
+        bool child_finished = false;
+        for (int attempt = 0; attempt < 12 && !child_finished; ++attempt) {
+            const pid_t child = ::fork();
+            if (child == 0) {
+                try {
+                    (void)vectorforge::build_out_of_core_graph(data.segments, out, work, params);
+                    ::_exit(0);
+                } catch (...) {
+                    ::_exit(3);
+                }
+            }
+            ::usleep(static_cast<useconds_t>(delay_us(generator)));
+            if (::kill(child, SIGKILL) == 0) ++kills;
+            int status = 0;
+            ::waitpid(child, &status, 0);
+            child_finished = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+        (void)vectorforge::build_out_of_core_graph(data.segments, out, work, params);
+        check(kills > 0 && file_bytes(out) == baseline_bytes,
+              "builds killed with SIGKILL (" + std::to_string(kills) + "x) resume to byte-identical output");
+    }
+
+    // 7. Completed build: re-running is a no-op; config mismatch and overwrite are refused.
+    {
+        const auto again = vectorforge::build_out_of_core_graph(data.segments, baseline, data.dir / "work-baseline", params);
+        check(again.resumed && file_bytes(baseline) == baseline_bytes, "re-running a completed build is a verified no-op");
+        auto different = params;
+        different.graph.build_list = 40;
+        check_throws([&] {
+            (void)vectorforge::build_out_of_core_graph(data.segments, data.dir / "other.vfidx", data.dir / "work-baseline", different);
+        }, "resuming with a different configuration is refused");
+        check_throws([&] {
+            (void)vectorforge::build_out_of_core_graph(data.segments, baseline, data.dir / "work-fresh", params);
+        }, "a fresh build refuses to replace an existing output file");
+        bool budget_error = false;
+        try {
+            (void)vectorforge::build_out_of_core_graph(data.segments, data.dir / "tiny.vfidx", data.dir / "work-tiny",
+                                                       small_ooc_params(2ULL << 20U));
+        } catch (const vectorforge::MemoryBudgetExceeded&) {
+            budget_error = true;
+        }
+        check(budget_error, "an infeasible memory budget is rejected at planning time");
+        const auto other_dim = data.dir / "dim8.vfseg";
+        {
+            vectorforge::VectorSegmentWriter writer(other_dim, 8, Metric::l2, 4);
+            const std::array<std::uint64_t, 1> id{1};
+            const std::array<float, 8> vector{};
+            writer.append(id, vector);
+            writer.finalize();
+        }
+        auto mixed = data.segments;
+        mixed.push_back(other_dim);
+        check_throws([&] {
+            (void)vectorforge::build_out_of_core_graph(mixed, data.dir / "mixed.vfidx", data.dir / "work-mixed", params);
+        }, "segments with different dimensions are rejected");
+    }
+    std::filesystem::remove_all(data.dir);
+}
+
+void test_streaming_disk_writer() {
+    // save_streaming() must produce the same bytes as save().
+    constexpr std::size_t rows = 900;
+    constexpr std::size_t dimension = 12;
+    const auto vectors = clustered_vectors(rows, dimension, 7, 5);
+    std::vector<std::uint64_t> ids(rows);
+    for (std::size_t row = 0; row < rows; ++row) ids[row] = row * 5 + 1;
+    vectorforge::VamanaIndex index(dimension, vectorforge::Metric::l2, 12);
+    index.build(ids, vectors, 32);
+    const auto direct = unique_temp("direct.vfidx");
+    const auto streamed = unique_temp("streamed.vfidx");
+    std::filesystem::remove(streamed);
+    vectorforge::DiskVamanaIndex::save(index, direct);
+    auto disk = vectorforge::DiskVamanaIndex::open(direct, 1);
+
+    // Re-derive adjacency from the saved file by searching is not possible, so
+    // rebuild the same in-memory graph and stream it via a small adapter.
+    struct Adapter final : vectorforge::DiskIndexRowSource {
+        const std::vector<std::uint64_t>& ids;
+        const std::vector<float>& vectors;
+        std::size_t dimension;
+        std::vector<std::vector<std::uint32_t>> graph;
+        Adapter(const std::vector<std::uint64_t>& i, const std::vector<float>& v, std::size_t d) : ids(i), vectors(v), dimension(d) {}
+        void read_ids(std::size_t begin, std::span<std::uint64_t> out) override { std::copy_n(ids.begin() + static_cast<std::ptrdiff_t>(begin), out.size(), out.begin()); }
+        void read_vectors(std::size_t begin, std::size_t count, std::span<float> out) override {
+            std::copy_n(vectors.begin() + static_cast<std::ptrdiff_t>(begin * dimension), count * dimension, out.begin());
+        }
+        void read_norms(std::size_t, std::span<float> out) override { std::fill(out.begin(), out.end(), 1.0F); }
+        std::size_t read_neighbors(std::size_t row, std::span<std::uint32_t> out) override {
+            std::copy(graph[row].begin(), graph[row].end(), out.begin());
+            return graph[row].size();
+        }
+    } adapter(ids, vectors, dimension);
+    const vectorforge::VectorView view{vectors.data(), rows, dimension, vectorforge::Metric::l2, {}};
+    vectorforge::VamanaBuildParams params;
+    params.max_degree = 12;
+    params.build_list = 32;
+    // Entry point identical to VamanaIndex (mean-closest row) via disk header.
+    const std::size_t entry = [&] {
+        std::vector<double> mean(dimension, 0.0);
+        for (std::size_t r = 0; r < rows; ++r) for (std::size_t d = 0; d < dimension; ++d) mean[d] += vectors[r * dimension + d];
+        for (auto& m : mean) m /= static_cast<double>(rows);
+        double best = 1e300; std::size_t arg = 0;
+        for (std::size_t r = 0; r < rows; ++r) {
+            double dist = 0.0;
+            for (std::size_t d = 0; d < dimension; ++d) { const double delta = vectors[r * dimension + d] - mean[d]; dist += delta * delta; }
+            if (dist < best) { best = dist; arg = r; }
+        }
+        return arg;
+    }();
+    const auto flat = vectorforge::build_vamana_graph(view, entry, params);
+    adapter.graph.resize(rows);
+    for (std::size_t r = 0; r < rows; ++r) adapter.graph[r].assign(flat.neighbors(r).begin(), flat.neighbors(r).end());
+    vectorforge::DiskVamanaIndex::save_streaming({rows, dimension, 12, entry, vectorforge::Metric::l2}, adapter, streamed, 100);
+    check(file_bytes(direct) == file_bytes(streamed), "streaming disk index writer is byte-identical to save()");
+    check_throws([&] {
+        vectorforge::DiskVamanaIndex::save_streaming({rows, dimension, 12, entry, vectorforge::Metric::l2}, adapter, streamed, 100);
+    }, "streaming disk index writer refuses to replace an existing file by default");
+    std::error_code ignored;
+    std::filesystem::remove(direct, ignored);
+    std::filesystem::remove(streamed, ignored);
+}
 }
 int main() {
     test_distances(); test_cosine_search_and_ties(); test_l2_search(); test_validation_and_batch();
     test_product_quantizer(); test_ivf_pq_index(); test_vamana_graph_index(); test_disk_vamana_index(); test_streaming_segment(); test_persistence();
     test_distance_kernels(); test_graph_analysis(); test_vamana_builder(); test_vamana_edge_cases(); test_vecs_file();
     test_default_builder_selection(); test_v010_compatibility();
+    test_io_primitives(); test_streaming_disk_writer(); test_out_of_core_builder();
     if (failures != 0) { std::cerr << failures << " test(s) failed\n"; return 1; }
     std::cout << "All VectorForge tests passed.\n";
     return 0;

@@ -68,6 +68,16 @@ public:
     [[nodiscard]] float norm(std::size_t row) const;
     [[nodiscard]] std::span<const float> vector(std::size_t row) const;
 
+    // Copy rows [begin, begin + count) with positioned reads (pread on POSIX)
+    // instead of through the mapping, so bulk scans do not fault mapped pages
+    // into the process RSS. `ids` (count entries) and `vectors` (count *
+    // dimension floats) may each be empty to skip that column. Uses a
+    // transient buffer of count * record_stride() bytes.
+    void read_records(std::size_t begin, std::size_t count,
+                      std::span<std::uint64_t> ids, std::span<float> vectors) const;
+    // Payload checksum recorded in the segment header (identifies its content).
+    [[nodiscard]] std::uint64_t payload_checksum() const noexcept;
+
 private:
     struct Impl;
     explicit VectorSegment(std::unique_ptr<Impl> impl) noexcept;

@@ -35,6 +35,14 @@ std::uint64_t FlatGraph::edge_count() const noexcept {
     return total;
 }
 
+float vamana_distance(Metric metric, const float* a, bool a_zero,
+                      const float* b, bool b_zero, std::size_t dimension) noexcept {
+    if (metric == Metric::l2) return kernels::l2_squared(a, b, dimension);
+    if (a_zero && b_zero) return 0.0F;
+    if (a_zero || b_zero) return 1.0F;
+    return 1.0F - std::clamp(kernels::dot(a, b, dimension), -1.0F, 1.0F);
+}
+
 GraphConnectivity analyze_graph(const FlatGraph& graph, std::size_t entrypoint) {
     return analyze_graph(graph.rows(), entrypoint,
                          [&graph](std::size_t row) { return graph.neighbors(row); });
@@ -59,15 +67,9 @@ public:
     [[nodiscard]] const float* row(std::size_t r) const noexcept { return view_.data + r * view_.dimension; }
 
     [[nodiscard]] float between(std::size_t a, std::size_t b) const noexcept {
-        if (view_.metric == Metric::l2) return kernels::l2_squared(row(a), row(b), view_.dimension);
-        if (!view_.zero_vector.empty()) {
-            const bool za = view_.zero_vector[a] != 0;
-            const bool zb = view_.zero_vector[b] != 0;
-            if (za && zb) return 0.0F;
-            if (za || zb) return 1.0F;
-        }
-        const float similarity = std::clamp(kernels::dot(row(a), row(b), view_.dimension), -1.0F, 1.0F);
-        return 1.0F - similarity;
+        const bool za = !view_.zero_vector.empty() && view_.zero_vector[a] != 0;
+        const bool zb = !view_.zero_vector.empty() && view_.zero_vector[b] != 0;
+        return vamana_distance(view_.metric, row(a), za, row(b), zb, view_.dimension);
     }
 
 private:

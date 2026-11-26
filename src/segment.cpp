@@ -1,6 +1,7 @@
 #include "vectorforge/segment.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -12,6 +13,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -383,6 +385,45 @@ float VectorSegment::norm(std::size_t row) const {
     float value = 0.0F;
     std::memcpy(&value, record + 8, sizeof(value));
     return value;
+}
+
+void VectorSegment::read_records(std::size_t begin, std::size_t count,
+                                 std::span<std::uint64_t> ids, std::span<float> vectors) const {
+    if (!impl_) throw std::logic_error("vector segment is not open");
+    const auto& h = impl_->header;
+    if (begin > h.rows || count > h.rows - begin) throw std::out_of_range("vector segment row range is out of range");
+    if (!ids.empty() && ids.size() != count) throw std::invalid_argument("ids span must have count entries");
+    if (!vectors.empty() && vectors.size() != count * h.dimension) {
+        throw std::invalid_argument("vectors span must have count * dimension entries");
+    }
+    if (count == 0) return;
+    const auto stride = static_cast<std::size_t>(h.record_stride);
+    std::vector<std::byte> buffer(count * stride);
+    const std::uint64_t offset = h.records_offset + static_cast<std::uint64_t>(begin) * h.record_stride;
+#if defined(__unix__) || defined(__APPLE__)
+    std::size_t done = 0;
+    while (done < buffer.size()) {
+        const ssize_t got = ::pread(impl_->fd, buffer.data() + done, buffer.size() - done,
+                                    static_cast<off_t>(offset + done));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::system_error(errno, std::generic_category(), "pread vector segment");
+        }
+        if (got == 0) throw std::runtime_error("vector segment truncated during read");
+        done += static_cast<std::size_t>(got);
+    }
+#else
+    std::memcpy(buffer.data(), impl_->data + offset, buffer.size());
+#endif
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::byte* record = buffer.data() + i * stride;
+        if (!ids.empty()) std::memcpy(&ids[i], record, sizeof(std::uint64_t));
+        if (!vectors.empty()) std::memcpy(vectors.data() + i * h.dimension, record + 16, h.dimension * sizeof(float));
+    }
+}
+
+std::uint64_t VectorSegment::payload_checksum() const noexcept {
+    return impl_ ? impl_->header.payload_checksum : 0;
 }
 
 std::span<const float> VectorSegment::vector(std::size_t row) const {

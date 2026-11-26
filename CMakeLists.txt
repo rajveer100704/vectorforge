@@ -17,6 +17,10 @@ add_library(vectorforge
     src/distance_kernels.cpp
     src/vamana_builder.cpp
     src/vecs_file.cpp
+    src/io/crc32c.cpp
+    src/io/file.cpp
+    src/memory_budget.cpp
+    src/out_of_core_builder.cpp
 )
 find_package(Threads REQUIRED)
 target_link_libraries(vectorforge PUBLIC Threads::Threads)
@@ -53,6 +57,16 @@ if(VECTORFORGE_BUILD_BENCHMARKS)
     target_link_libraries(vectorforge_segment_bench PRIVATE vectorforge)
     add_executable(vectorforge_vamana_compare benchmarks/vamana_compare_bench.cpp)
     target_link_libraries(vectorforge_vamana_compare PRIVATE vectorforge)
+    add_executable(vectorforge_disk_index_eval benchmarks/disk_index_eval.cpp)
+    target_link_libraries(vectorforge_disk_index_eval PRIVATE vectorforge)
+endif()
+
+option(VECTORFORGE_BUILD_TOOLS "Build VectorForge command-line tools" ON)
+if(VECTORFORGE_BUILD_TOOLS)
+    add_executable(vectorforge_vecs_to_segments tools/vecs_to_segments.cpp)
+    target_link_libraries(vectorforge_vecs_to_segments PRIVATE vectorforge)
+    add_executable(vectorforge_build_graph tools/build_graph.cpp)
+    target_link_libraries(vectorforge_build_graph PRIVATE vectorforge)
 endif()
 
 if(VECTORFORGE_BUILD_TESTS)

@@ -19,6 +19,30 @@ enum class RerankBackend {
     io_uring
 };
 
+// Row source for DiskVamanaIndex::save_streaming(). Sections are requested in
+// file order (IDs, vectors, norms, then adjacency twice: once for degrees,
+// once for neighbor lists), each in ascending row order.
+class DiskIndexRowSource {
+public:
+    virtual ~DiskIndexRowSource() = default;
+    // Rows [begin, begin + ids.size()).
+    virtual void read_ids(std::size_t begin, std::span<std::uint64_t> ids) = 0;
+    // Stored-form vectors (L2-normalized for cosine), count rows.
+    virtual void read_vectors(std::size_t begin, std::size_t count, std::span<float> vectors) = 0;
+    // Stored norms: 1 for L2 rows and non-zero cosine rows, 0 for zero cosine vectors.
+    virtual void read_norms(std::size_t begin, std::span<float> norms) = 0;
+    // Writes row's neighbors to `out` (capacity max_degree) and returns the degree.
+    virtual std::size_t read_neighbors(std::size_t row, std::span<std::uint32_t> out) = 0;
+};
+
+struct DiskIndexLayout {
+    std::size_t rows = 0;
+    std::size_t dimension = 0;
+    std::size_t max_degree = 0;
+    std::size_t entrypoint = 0;
+    Metric metric = Metric::l2;
+};
+
 // Read-only, memory-mapped representation of a built VamanaIndex.
 // The file stores IDs, normalized vectors, cosine zero-norm flags, and a
 // flattened CSR adjacency array. On Linux, pages are faulted in on demand;
@@ -36,6 +60,22 @@ public:
     // Persist a completed in-memory graph to one versioned, aligned file.
     // Writes to a temporary sibling and renames it into place on success.
     static void save(const VamanaIndex& index, const std::filesystem::path& path);
+
+    // Write the same v2 format as save() from a streaming source, with memory
+    // bounded by chunk_rows (vectors) plus I/O buffers. The output is
+    // byte-identical to save() for the same graph. The file is written to a
+    // unique temporary, fsynced, and published without replacing an existing
+    // file unless replace_existing is true; the directory is fsynced.
+    // save_streaming_memory_bytes() is the transient memory it allocates.
+    static void save_streaming(const DiskIndexLayout& layout,
+                               DiskIndexRowSource& source,
+                               const std::filesystem::path& path,
+                               std::size_t chunk_rows = 16384,
+                               bool replace_existing = false,
+                               std::size_t write_buffer_bytes = 1U << 20U);
+    [[nodiscard]] static std::uint64_t save_streaming_memory_bytes(const DiskIndexLayout& layout,
+                                                                    std::size_t chunk_rows = 16384,
+                                                                    std::size_t write_buffer_bytes = 1U << 20U);
 
     // Persist an additional PQ code for every vector. Codebooks are trained on
     // a deterministic sample (up to 100k rows); original FP32 vectors remain

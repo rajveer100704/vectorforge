@@ -1,4 +1,5 @@
 #include "vectorforge/disk_vamana_index.hpp"
+#include "vectorforge/io/file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,7 +44,7 @@ constexpr std::uint32_t kFormatVersion = 2;
 constexpr std::size_t kHeaderBytes = 192;
 constexpr std::uint64_t kAlignment = 64;
 
-// Fixed 128-byte on-disk header. All section offsets are 64-byte aligned.
+// Fixed 192-byte on-disk header. All section offsets are 64-byte aligned.
 struct DiskHeader {
     char magic[8]{};
     std::uint32_t version{};
@@ -758,6 +759,146 @@ void DiskVamanaIndex::save_impl(const VamanaIndex& index,
         output.close();
         if (!output) throw std::runtime_error("failed to close disk index file");
         std::filesystem::rename(temporary, path);
+    } catch (...) {
+        std::filesystem::remove(temporary, ignored);
+        throw;
+    }
+}
+
+
+std::uint64_t DiskVamanaIndex::save_streaming_memory_bytes(const DiskIndexLayout& layout, std::size_t chunk_rows,
+                                                            std::size_t write_buffer_bytes) {
+    const std::uint64_t chunk = std::max<std::size_t>(chunk_rows, 1);
+    return chunk * (sizeof(std::uint64_t) + sizeof(float) + layout.dimension * sizeof(float)) +
+           layout.max_degree * sizeof(std::uint32_t) + std::max<std::size_t>(write_buffer_bytes, 4096);
+}
+
+void DiskVamanaIndex::save_streaming(const DiskIndexLayout& layout,
+                                     DiskIndexRowSource& source,
+                                     const std::filesystem::path& path,
+                                     std::size_t chunk_rows,
+                                     bool replace_existing,
+                                     std::size_t write_buffer_bytes) {
+    if (std::endian::native != std::endian::little) {
+        throw std::runtime_error("VectorForge disk format currently requires a little-endian host");
+    }
+    if (path.empty()) throw std::invalid_argument("disk index path cannot be empty");
+    if (layout.rows == 0 || layout.dimension == 0 || layout.max_degree < 4 ||
+        layout.rows > std::numeric_limits<std::uint32_t>::max() || layout.entrypoint >= layout.rows ||
+        (layout.metric != Metric::l2 && layout.metric != Metric::cosine)) {
+        throw std::invalid_argument("invalid streaming disk index layout");
+    }
+    chunk_rows = std::max<std::size_t>(chunk_rows, 1);
+    const std::uint64_t rows = layout.rows;
+    const std::uint64_t dimension = layout.dimension;
+    std::vector<std::uint32_t> neighbor_buffer(layout.max_degree);
+
+    // Pass 1 over adjacency: edge count (needed for the header and offsets).
+    std::uint64_t edges = 0;
+    for (std::size_t row = 0; row < layout.rows; ++row) {
+        const std::size_t degree = source.read_neighbors(row, neighbor_buffer);
+        if (degree > layout.max_degree) throw std::runtime_error("streamed row exceeds max_degree");
+        edges = checked_add(edges, degree, "edge count");
+    }
+
+    DiskHeader header{};
+    std::copy(kMagic.begin(), kMagic.end(), header.magic);
+    header.version = kFormatVersion;
+    header.metric = static_cast<std::uint32_t>(layout.metric);
+    header.dimension = dimension;
+    header.rows = rows;
+    header.entrypoint = layout.entrypoint;
+    header.max_degree = layout.max_degree;
+    header.edges = edges;
+    std::uint64_t cursor = kHeaderBytes;
+    header.ids_offset = align_up(cursor);
+    cursor = checked_add(header.ids_offset, checked_mul(rows, sizeof(std::uint64_t), "ID bytes"), "after IDs");
+    header.vectors_offset = align_up(cursor);
+    cursor = checked_add(header.vectors_offset,
+        checked_mul(checked_mul(rows, dimension, "vector element count"), sizeof(float), "vector bytes"), "after vectors");
+    header.norms_offset = align_up(cursor);
+    cursor = checked_add(header.norms_offset, checked_mul(rows, sizeof(float), "norm bytes"), "after norms");
+    header.offsets_offset = align_up(cursor);
+    cursor = checked_add(header.offsets_offset, checked_mul(rows + 1, sizeof(std::uint64_t), "adjacency offset bytes"), "after offsets");
+    header.neighbors_offset = align_up(cursor);
+    cursor = checked_add(header.neighbors_offset, checked_mul(edges, sizeof(std::uint32_t), "neighbor bytes"), "after neighbors");
+    header.file_size = cursor;
+    header.checksum = checksum_header(header);
+
+    if (const auto parent = path.parent_path(); !parent.empty()) std::filesystem::create_directories(parent);
+    std::filesystem::path temporary = path;
+    temporary += ".tmp-" + std::to_string(::getpid());
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    try {
+        io::BufferedWriter out(io::File::create_exclusive(temporary), write_buffer_bytes);
+        std::uint64_t position = 0;
+        const auto pad_to = [&](std::uint64_t target) {
+            static constexpr std::array<char, 64> zeros{};
+            while (position < target) {
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(zeros.size(), target - position));
+                out.write(zeros.data(), count);
+                position += count;
+            }
+        };
+        out.write(&header, sizeof(header));
+        position = sizeof(header);
+
+        pad_to(header.ids_offset);
+        {
+            std::vector<std::uint64_t> ids(chunk_rows);
+            for (std::size_t begin = 0; begin < layout.rows; begin += chunk_rows) {
+                const std::size_t count = std::min(chunk_rows, layout.rows - begin);
+                source.read_ids(begin, std::span<std::uint64_t>(ids.data(), count));
+                out.write(ids.data(), count * sizeof(std::uint64_t));
+                position += count * sizeof(std::uint64_t);
+            }
+        }
+        pad_to(header.vectors_offset);
+        {
+            std::vector<float> vectors(chunk_rows * layout.dimension);
+            for (std::size_t begin = 0; begin < layout.rows; begin += chunk_rows) {
+                const std::size_t count = std::min(chunk_rows, layout.rows - begin);
+                source.read_vectors(begin, count, std::span<float>(vectors.data(), count * layout.dimension));
+                out.write(vectors.data(), count * layout.dimension * sizeof(float));
+                position += count * layout.dimension * sizeof(float);
+            }
+        }
+        pad_to(header.norms_offset);
+        {
+            std::vector<float> norms(chunk_rows);
+            for (std::size_t begin = 0; begin < layout.rows; begin += chunk_rows) {
+                const std::size_t count = std::min(chunk_rows, layout.rows - begin);
+                source.read_norms(begin, std::span<float>(norms.data(), count));
+                out.write(norms.data(), count * sizeof(float));
+                position += count * sizeof(float);
+            }
+        }
+        pad_to(header.offsets_offset);
+        {
+            std::uint64_t running = 0;
+            out.write_value(running);
+            for (std::size_t row = 0; row < layout.rows; ++row) {
+                running += source.read_neighbors(row, neighbor_buffer);
+                out.write_value(running);
+            }
+            position += (rows + 1) * sizeof(std::uint64_t);
+            if (running != edges) throw std::runtime_error("streamed adjacency changed between passes");
+        }
+        pad_to(header.neighbors_offset);
+        for (std::size_t row = 0; row < layout.rows; ++row) {
+            const std::size_t degree = source.read_neighbors(row, neighbor_buffer);
+            for (std::size_t i = 0; i < degree; ++i) {
+                if (neighbor_buffer[i] >= rows || neighbor_buffer[i] == row) {
+                    throw std::runtime_error("streamed graph contains an invalid adjacency entry");
+                }
+            }
+            out.write(neighbor_buffer.data(), degree * sizeof(std::uint32_t));
+            position += degree * sizeof(std::uint32_t);
+        }
+        if (position != header.file_size) throw std::logic_error("streamed disk index size mismatch");
+        (void)out.finish(true);
+        io::publish_file(temporary, path, replace_existing);
     } catch (...) {
         std::filesystem::remove(temporary, ignored);
         throw;
