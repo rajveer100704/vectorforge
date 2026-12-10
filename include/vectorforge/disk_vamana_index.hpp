@@ -33,6 +33,9 @@ public:
     virtual void read_norms(std::size_t begin, std::span<float> norms) = 0;
     // Writes row's neighbors to `out` (capacity max_degree) and returns the degree.
     virtual std::size_t read_neighbors(std::size_t row, std::span<std::uint32_t> out) = 0;
+    // Degrees of rows [begin, begin + out.size()). The default reads full
+    // neighbor lists; sources with a cheaper degree column should override.
+    virtual void read_degrees(std::size_t begin, std::span<std::uint32_t> out);
 };
 
 struct DiskIndexLayout {
@@ -41,6 +44,13 @@ struct DiskIndexLayout {
     std::size_t max_degree = 0;
     std::size_t entrypoint = 0;
     Metric metric = Metric::l2;
+    // Total edge count if known (saves a pass over the adjacency); 0 = compute.
+    std::uint64_t edges = 0;
+};
+
+struct StreamedFile {
+    std::uint64_t bytes = 0;
+    std::uint32_t crc32c = 0; // CRC-32C of the complete file, computed while writing.
 };
 
 // Read-only, memory-mapped representation of a built VamanaIndex.
@@ -67,7 +77,7 @@ public:
     // unique temporary, fsynced, and published without replacing an existing
     // file unless replace_existing is true; the directory is fsynced.
     // save_streaming_memory_bytes() is the transient memory it allocates.
-    static void save_streaming(const DiskIndexLayout& layout,
+    static StreamedFile save_streaming(const DiskIndexLayout& layout,
                                DiskIndexRowSource& source,
                                const std::filesystem::path& path,
                                std::size_t chunk_rows = 16384,

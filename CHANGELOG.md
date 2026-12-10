@@ -15,6 +15,16 @@
 - v0.10 compatibility fixtures (`tests/fixtures/`), produced by the v0.10.0 library, are opened, validated and searched by the test suite.
 - Tests: kernel accuracy, graph analysis, recall at non-exhaustive beams, identical output across thread counts, tiny, duplicate-heavy and zero-vector datasets, disk round-trip, memory-budget enforcement, and vecs-reader integrity.
 
+### M2 — Out-of-core graph construction
+
+- Added `build_out_of_core_graph()` and the `vectorforge_build_graph` CLI for bounded-memory Vamana construction directly from immutable segments. The pipeline: k-means partitioning sized from a sample, overlapping assignment, per-partition builds, k-way merge, reachability repair, and streaming v2 index output. See `docs/out-of-core-build.md`.
+- Added `MemoryBudget`, with RAII reservations, plan-time feasibility checks for every step, and peak tracking. Added `read_process_memory()`/`reset_peak_rss()`.
+- Added checkpoint/resume through a CRC-protected `BUILD_STATE` and atomically published, CRC-verified artifacts. Output is byte-identical after interruption at any checkpoint or `SIGKILL`, and independent of thread count.
+- Added the `vectorforge::io` layer: CRC-32C (SSE4.2), `File`, `BufferedWriter`/`BufferedReader`, fsync'd atomic publish with no-replace semantics.
+- Added `DiskVamanaIndex::save_streaming()`, whose output is byte-identical to `save()`.
+- Added `VectorSegment::read_records()`, a pread bulk read that keeps segment pages out of RSS.
+- Added tools `vectorforge_vecs_to_segments` and `vectorforge_disk_index_eval`, and `benchmarks/scripts/run_m2_sift.sh`.
+
 ## 0.10.0
 
 - Added streaming immutable vector segments (`.vfseg`) with bounded staging buffers.

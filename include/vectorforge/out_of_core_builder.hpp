@@ -89,7 +89,9 @@ struct OutOfCoreBuildReport {
     std::uint64_t work_bytes_written = 0;    // Intermediate bytes written in this run.
     bool resumed = false;
     std::vector<std::string> skipped_checkpoints; // Already complete when this run started.
-    std::vector<std::pair<std::string, double>> step_seconds;
+    std::vector<std::pair<std::string, double>> step_seconds;      // Wall clock per step.
+    std::vector<std::pair<std::string, double>> step_cpu_seconds;  // Process user+sys CPU per step.
+    std::vector<std::pair<std::string, double>> step_sys_seconds;  // Kernel (sys) CPU per step.
     double total_seconds = 0.0;
 };
 

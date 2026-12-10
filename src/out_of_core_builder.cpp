@@ -23,6 +23,8 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include <sys/resource.h>
+
 namespace vectorforge {
 namespace {
 
@@ -266,7 +268,7 @@ private:
 
     std::string configuration() const {
         std::ostringstream out;
-        out << std::setprecision(17) << "v1 kernel=" << kernels::active_kernel() << " metric=" << static_cast<int>(metric_)
+        out << std::setprecision(17) << "v2 kernel=" << kernels::active_kernel() << " metric=" << static_cast<int>(metric_)
             << " dim=" << dimension_ << " rows=" << rows_ << " R=" << params_.graph.max_degree
             << " L=" << params_.graph.build_list << " alpha=" << params_.graph.alpha
             << " passes=" << params_.graph.passes << " seed=" << params_.graph.seed
@@ -355,14 +357,14 @@ private:
 
     static std::string owner_of(const std::string& artifact) {
         if (artifact == "centroids.bin") return "centroids";
-        if (artifact == "vectors.bin" || artifact == "zero.bin" || artifact.rfind("shard-", 0) == 0) {
+        if (artifact == "vectors.bin" || artifact == "zero.bin" || artifact == "ids.bin" || artifact.rfind("shard-", 0) == 0) {
             if (artifact.find(".adj") != std::string::npos) {
                 const auto begin = std::string("shard-").size();
                 return "shard:" + std::to_string(std::stoull(artifact.substr(begin)));
             }
             return "assign";
         }
-        if (artifact == "graph.adj") return "merge";
+        if (artifact == "graph.adj" || artifact == "degrees.bin") return "merge";
         if (artifact == "repairs.bin") return "connectivity";
         if (artifact == "output.vfidx") return "output";
         return "plan";
@@ -400,6 +402,18 @@ private:
         return artifact;
     }
 
+    static double cpu_seconds() {
+        rusage usage{};
+        (void)::getrusage(RUSAGE_SELF, &usage);
+        return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
+               static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+    }
+    static double sys_seconds() {
+        rusage usage{};
+        (void)::getrusage(RUSAGE_SELF, &usage);
+        return static_cast<double>(usage.ru_stime.tv_sec) + static_cast<double>(usage.ru_stime.tv_usec) / 1e6;
+    }
+
     template <typename Body>
     void step(const std::string& name, Body&& body) {
         if (state_.done.count(name) != 0) {
@@ -407,10 +421,14 @@ private:
             return;
         }
         const auto start = Clock::now();
+        const double cpu_start = cpu_seconds();
+        const double sys_start = sys_seconds();
         body();
         state_.done.insert(name);
         save_state();
         report_.step_seconds.emplace_back(name, std::chrono::duration<double>(Clock::now() - start).count());
+        report_.step_cpu_seconds.emplace_back(name, cpu_seconds() - cpu_start);
+        report_.step_sys_seconds.emplace_back(name, sys_seconds() - sys_start);
         if (hook_) hook_(name);
     }
 
@@ -444,12 +462,15 @@ private:
                kKmeansBlocks * partitions * (dimension_ * sizeof(double) + sizeof(std::size_t)) + input_.record_stride();
     }
     [[nodiscard]] std::size_t shard_vector_buffer() const { return std::max<std::size_t>(4096, params_.io_buffer_bytes / 4); }
+    [[nodiscard]] std::size_t small_buffer() const {
+        return std::clamp<std::size_t>(params_.io_buffer_bytes / 16, 4096, 64U << 10U);
+    }
     [[nodiscard]] std::uint64_t assign_bytes(std::size_t partitions, std::size_t overlap) const {
         const std::uint64_t chunk = chunk_rows();
-        return chunk * (dimension_ * sizeof(float) + input_.record_stride() + 1 +
+        return chunk * (dimension_ * sizeof(float) + input_.record_stride() + 1 + sizeof(std::uint64_t) +
                         ranked_partitions(partitions, overlap) * sizeof(std::uint32_t)) +
-               partitions * dimension_ * sizeof(float) + partitions * (shard_vector_buffer() + 2 * 4096 + 512) +
-               2 * static_cast<std::uint64_t>(params_.io_buffer_bytes) + dimension_ * sizeof(double) +
+               partitions * dimension_ * sizeof(float) + partitions * (shard_vector_buffer() + 2 * small_buffer() + 512) +
+               2 * static_cast<std::uint64_t>(params_.io_buffer_bytes) + (1U << 16U) + dimension_ * sizeof(double) +
                threads_ * partitions * 8ULL;
     }
     [[nodiscard]] std::uint64_t entry_bytes() const {
@@ -463,7 +484,7 @@ private:
             ? static_cast<std::uint64_t>(rows_) * (dimension_ * sizeof(float) + 1) +
                   (overlap * degree_) * (overlap * degree_ + 16) * sizeof(float)
             : 0;
-        return exact + partitions * (2 * merge_buffer() + 256) + params_.io_buffer_bytes +
+        return exact + partitions * (2 * merge_buffer() + 256) + params_.io_buffer_bytes + 4096 +
                (overlap * degree_ + degree_ + 1) * (sizeof(std::uint32_t) + sizeof(float)) * 2 +
                (rows_ + 63) / 64 * sizeof(std::uint64_t);
     }
@@ -547,12 +568,7 @@ private:
         const std::size_t sample = sample_size(params_.max_partitions);
         auto sample_reservation = budget_.reserve(static_cast<std::uint64_t>(sample) * dim * sizeof(float), "k-means sample");
         std::vector<float> data(sample * dim);
-        std::uint8_t ignored_flag = 0;
-        for (std::size_t i = 0; i < sample; ++i) {
-            const std::size_t row = static_cast<std::size_t>((static_cast<unsigned long long>(i) * rows_) / sample);
-            input_.read(row, 1, {}, std::span<float>(data.data() + i * dim, dim));
-            to_stored_form(metric_, data.data() + i * dim, dim, ignored_flag);
-        }
+        read_sample(sample, data);
 
         // DiskANN-style partition sizing: cluster, project partition sizes
         // from the sample (each row counted in its `overlap` nearest
@@ -597,6 +613,40 @@ private:
         auto out = writer("centroids.bin", 1U << 16U);
         out.write(centroids.data(), centroids.size() * sizeof(float));
         record_artifact("centroids.bin", finish(out));
+    }
+
+    // Sample rows are (i * rows) / sample. A dense sample (average stride <=
+    // 32 rows) is gathered from large sequential chunk reads; a sparse one by
+    // per-row reads. Both produce identical data; profiling on WSL2 showed
+    // ~220 us per small pread, making 100K single-row reads the dominant cost.
+    void read_sample(std::size_t sample, std::vector<float>& data) {
+        const std::size_t dim = dimension_;
+        std::uint8_t ignored_flag = 0;
+        const auto sample_row = [&](std::size_t i) {
+            return static_cast<std::size_t>((static_cast<unsigned long long>(i) * rows_) / sample);
+        };
+        if (rows_ / sample <= 32) {
+            const std::size_t chunk = std::min<std::size_t>(chunk_rows(), rows_);
+            auto reservation = budget_.reserve(static_cast<std::uint64_t>(chunk) * (dim * sizeof(float) + input_.record_stride()),
+                                               "sample scan");
+            std::vector<float> block(chunk * dim);
+            std::size_t next = 0;
+            for (std::size_t begin = 0; begin < rows_ && next < sample; begin += chunk) {
+                const std::size_t count = std::min(chunk, rows_ - begin);
+                if (sample_row(next) >= begin + count) continue;
+                input_.read(begin, count, {}, std::span<float>(block.data(), count * dim));
+                while (next < sample && sample_row(next) < begin + count) {
+                    std::copy_n(block.data() + (sample_row(next) - begin) * dim, dim, data.data() + next * dim);
+                    to_stored_form(metric_, data.data() + next * dim, dim, ignored_flag);
+                    ++next;
+                }
+            }
+            return;
+        }
+        for (std::size_t i = 0; i < sample; ++i) {
+            input_.read(sample_row(i), 1, {}, std::span<float>(data.data() + i * dim, dim));
+            to_stored_form(metric_, data.data() + i * dim, dim, ignored_flag);
+        }
     }
 
     // Deterministic Lloyd's k-means (fixed block partition of the sample).
@@ -650,7 +700,7 @@ private:
         const std::size_t ranked = ranked_partitions(partitions_, overlap_);
         // Per-partition write buffers scale with io_buffer_bytes (P of them are open).
         const std::size_t kVectorBuffer = shard_vector_buffer();
-        const std::size_t kSmallBuffer = 4096;
+        const std::size_t kSmallBuffer = small_buffer();
         auto reservation = budget_.reserve(assign_bytes(partitions_, overlap_), "assignment pass");
 
         std::vector<float> centroids(partitions_ * dim);
@@ -661,6 +711,8 @@ private:
         }
 
         auto vectors_out = writer("vectors.bin", params_.io_buffer_bytes);
+        auto ids_out = writer("ids.bin", 1U << 16U);
+        std::vector<std::uint64_t> ids(chunk);
         auto zero_out = writer("zero.bin", params_.io_buffer_bytes);
         std::vector<io::BufferedWriter> shard_rows_out, shard_vecs_out, shard_zero_out;
         for (std::size_t p = 0; p < partitions_; ++p) {
@@ -676,14 +728,17 @@ private:
         std::vector<float> vectors(chunk * dim);
         std::vector<std::uint8_t> zero(chunk);
         std::vector<std::uint32_t> ranking(chunk * ranked);
+        std::vector<std::vector<std::pair<float, std::uint32_t>>> rank_scratch(threads_);
         std::vector<std::pair<float, std::uint32_t>> full_ranking;
         for (std::size_t begin = 0; begin < rows_; begin += chunk) {
             const std::size_t count = std::min(chunk, rows_ - begin);
-            input_.read(begin, count, {}, std::span<float>(vectors.data(), count * dim));
-            detail::parallel_for(0, count, threads_, 64, [&](std::size_t i, std::size_t) {
+            input_.read(begin, count, std::span<std::uint64_t>(ids.data(), count), std::span<float>(vectors.data(), count * dim));
+            ids_out.write(ids.data(), count * sizeof(std::uint64_t));
+            detail::parallel_for(0, count, threads_, 64, [&](std::size_t i, std::size_t worker) {
                 to_stored_form(metric_, vectors.data() + i * dim, dim, zero[i]);
                 if (partitions_ == 1) return;
-                std::vector<std::pair<float, std::uint32_t>> distances(partitions_);
+                auto& distances = rank_scratch[worker];
+                distances.resize(partitions_);
                 for (std::size_t c = 0; c < partitions_; ++c) {
                     distances[c] = {kernels::l2_squared(vectors.data() + i * dim, centroids.data() + c * dim, dim),
                                     static_cast<std::uint32_t>(c)};
@@ -740,6 +795,7 @@ private:
         }
 
         record_artifact("vectors.bin", finish(vectors_out));
+        record_artifact("ids.bin", finish(ids_out));
         record_artifact("zero.bin", finish(zero_out));
         for (std::size_t p = 0; p < partitions_; ++p) {
             const std::string prefix = "shard-" + std::to_string(p);
@@ -923,6 +979,7 @@ private:
         }
 
         auto out = writer("graph.adj", params_.io_buffer_bytes);
+        auto degrees_out = writer("degrees.bin", 4096);
         std::vector<std::pair<float, std::uint32_t>> candidates;
         std::vector<std::size_t> list_starts;
         std::vector<std::uint32_t> record(degree_ + 1);
@@ -990,6 +1047,7 @@ private:
             record[0] = static_cast<std::uint32_t>(degree);
             std::fill(record.begin() + 1 + static_cast<std::ptrdiff_t>(degree), record.end(), 0U);
             out.write(record.data(), record.size() * sizeof(std::uint32_t));
+            degrees_out.write_value(record[0]);
             edges += degree;
             min_degree = std::min(min_degree, degree);
             max_degree = std::max(max_degree, degree);
@@ -1000,6 +1058,7 @@ private:
             if (cursor.adjacency->read_value(extra)) throw std::runtime_error("partition adjacency has trailing data");
         }
         record_artifact("graph.adj", finish(out));
+        record_artifact("degrees.bin", finish(degrees_out));
 
         const auto entry = static_cast<std::size_t>(state_.get("entry"));
         std::size_t zero_in = 0;
@@ -1171,9 +1230,9 @@ private:
     // ---- final index ------------------------------------------------------------
     class Source final : public DiskIndexRowSource {
     public:
-        Source(const SegmentSet& input, const fs::path& work, std::size_t degree, std::size_t dimension,
-               Metric metric, std::size_t buffer)
-            : input_(input), vectors_(io::File::open_read(work / "vectors.bin")),
+        Source(const fs::path& work, std::size_t degree, std::size_t dimension, Metric metric, std::size_t buffer)
+            : vectors_(io::File::open_read(work / "vectors.bin")), ids_(io::File::open_read(work / "ids.bin")),
+              degrees_(io::File::open_read(work / "degrees.bin")),
               zero_(io::File::open_read(work / "zero.bin")), adjacency_path_(work / "graph.adj"),
               degree_(degree), dimension_(dimension), metric_(metric), buffer_(buffer), record_(degree + 1) {
             const auto bytes = io::read_file(work / "repairs.bin");
@@ -1196,7 +1255,15 @@ private:
             }
         }
         void read_ids(std::size_t begin, std::span<std::uint64_t> ids) override {
-            input_.read(begin, ids.size(), ids, {});
+            ids_.pread_exact(ids.data(), ids.size() * sizeof(std::uint64_t), begin * sizeof(std::uint64_t));
+        }
+        void read_degrees(std::size_t begin, std::span<std::uint32_t> out) override {
+            degrees_.pread_exact(out.data(), out.size() * sizeof(std::uint32_t), begin * sizeof(std::uint32_t));
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                if (const auto it = overlay_.find(static_cast<std::uint32_t>(begin + i)); it != overlay_.end()) {
+                    out[i] = static_cast<std::uint32_t>(it->second.size());
+                }
+            }
         }
         void read_vectors(std::size_t begin, std::size_t count, std::span<float> vectors) override {
             vectors_.pread_exact(vectors.data(), count * dimension_ * sizeof(float),
@@ -1228,8 +1295,9 @@ private:
         }
 
     private:
-        const SegmentSet& input_;
         io::File vectors_;
+        io::File ids_;
+        io::File degrees_;
         io::File zero_;
         fs::path adjacency_path_;
         std::size_t degree_;
@@ -1246,13 +1314,14 @@ private:
         const DiskIndexLayout layout{rows_, dimension_, degree_, static_cast<std::size_t>(state_.get("entry")), metric_};
         const std::size_t chunk = chunk_rows();
         auto reservation = budget_.reserve(output_bytes(state_.get("repaired")), "output index");
-        Source source(input_, work_, degree_, dimension_, metric_, params_.io_buffer_bytes);
+        Source source(work_, degree_, dimension_, metric_, params_.io_buffer_bytes);
         const fs::path staged = path("output.vfidx");
         fs::remove(staged);
-        DiskVamanaIndex::save_streaming(layout, source, staged, chunk, false, params_.io_buffer_bytes);
-        const auto digest = io::digest_file(staged, params_.io_buffer_bytes);
-        state_.artifacts["output.vfidx"] = Artifact{digest.size, digest.crc};
-        report_.work_bytes_written += digest.size;
+        DiskIndexLayout known = layout;
+        known.edges = state_.get("edges") + state_.get("repaired");
+        const auto written = DiskVamanaIndex::save_streaming(known, source, staged, chunk, false, params_.io_buffer_bytes);
+        state_.artifacts["output.vfidx"] = Artifact{written.bytes, written.crc32c};
+        report_.work_bytes_written += written.bytes;
     }
 
     void publish_output() {

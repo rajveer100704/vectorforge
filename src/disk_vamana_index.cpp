@@ -769,11 +769,25 @@ void DiskVamanaIndex::save_impl(const VamanaIndex& index,
 std::uint64_t DiskVamanaIndex::save_streaming_memory_bytes(const DiskIndexLayout& layout, std::size_t chunk_rows,
                                                             std::size_t write_buffer_bytes) {
     const std::uint64_t chunk = std::max<std::size_t>(chunk_rows, 1);
-    return chunk * (sizeof(std::uint64_t) + sizeof(float) + layout.dimension * sizeof(float)) +
+    return chunk * (sizeof(std::uint64_t) + 2 * sizeof(float) + layout.dimension * sizeof(float)) +
            layout.max_degree * sizeof(std::uint32_t) + std::max<std::size_t>(write_buffer_bytes, 4096);
 }
 
-void DiskVamanaIndex::save_streaming(const DiskIndexLayout& layout,
+void DiskIndexRowSource::read_degrees(std::size_t begin, std::span<std::uint32_t> out) {
+    std::vector<std::uint32_t> scratch(4096);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        for (;;) {
+            try {
+                out[i] = static_cast<std::uint32_t>(read_neighbors(begin + i, scratch));
+                break;
+            } catch (const std::out_of_range&) {
+                scratch.resize(scratch.size() * 2);
+            }
+        }
+    }
+}
+
+StreamedFile DiskVamanaIndex::save_streaming(const DiskIndexLayout& layout,
                                      DiskIndexRowSource& source,
                                      const std::filesystem::path& path,
                                      std::size_t chunk_rows,
@@ -793,12 +807,19 @@ void DiskVamanaIndex::save_streaming(const DiskIndexLayout& layout,
     const std::uint64_t dimension = layout.dimension;
     std::vector<std::uint32_t> neighbor_buffer(layout.max_degree);
 
-    // Pass 1 over adjacency: edge count (needed for the header and offsets).
-    std::uint64_t edges = 0;
-    for (std::size_t row = 0; row < layout.rows; ++row) {
-        const std::size_t degree = source.read_neighbors(row, neighbor_buffer);
-        if (degree > layout.max_degree) throw std::runtime_error("streamed row exceeds max_degree");
-        edges = checked_add(edges, degree, "edge count");
+    // Edge count (needed for the header): from the layout if the caller knows
+    // it, otherwise from one pass over the degrees.
+    std::vector<std::uint32_t> degrees(chunk_rows);
+    std::uint64_t edges = layout.edges;
+    if (edges == 0) {
+        for (std::size_t begin = 0; begin < layout.rows; begin += chunk_rows) {
+            const std::size_t count = std::min(chunk_rows, layout.rows - begin);
+            source.read_degrees(begin, std::span<std::uint32_t>(degrees.data(), count));
+            for (std::size_t i = 0; i < count; ++i) {
+                if (degrees[i] > layout.max_degree) throw std::runtime_error("streamed row exceeds max_degree");
+                edges = checked_add(edges, degrees[i], "edge count");
+            }
+        }
     }
 
     DiskHeader header{};
@@ -878,16 +899,23 @@ void DiskVamanaIndex::save_streaming(const DiskIndexLayout& layout,
         {
             std::uint64_t running = 0;
             out.write_value(running);
-            for (std::size_t row = 0; row < layout.rows; ++row) {
-                running += source.read_neighbors(row, neighbor_buffer);
-                out.write_value(running);
+            for (std::size_t begin = 0; begin < layout.rows; begin += chunk_rows) {
+                const std::size_t count = std::min(chunk_rows, layout.rows - begin);
+                source.read_degrees(begin, std::span<std::uint32_t>(degrees.data(), count));
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (degrees[i] > layout.max_degree) throw std::runtime_error("streamed row exceeds max_degree");
+                    running += degrees[i];
+                    out.write_value(running);
+                }
             }
             position += (rows + 1) * sizeof(std::uint64_t);
             if (running != edges) throw std::runtime_error("streamed adjacency changed between passes");
         }
         pad_to(header.neighbors_offset);
+        std::uint64_t written_edges = 0;
         for (std::size_t row = 0; row < layout.rows; ++row) {
             const std::size_t degree = source.read_neighbors(row, neighbor_buffer);
+            written_edges += degree;
             for (std::size_t i = 0; i < degree; ++i) {
                 if (neighbor_buffer[i] >= rows || neighbor_buffer[i] == row) {
                     throw std::runtime_error("streamed graph contains an invalid adjacency entry");
@@ -896,9 +924,13 @@ void DiskVamanaIndex::save_streaming(const DiskIndexLayout& layout,
             out.write(neighbor_buffer.data(), degree * sizeof(std::uint32_t));
             position += degree * sizeof(std::uint32_t);
         }
+        if (written_edges != edges) throw std::runtime_error("streamed adjacency does not match its degrees");
         if (position != header.file_size) throw std::logic_error("streamed disk index size mismatch");
-        (void)out.finish(true);
+        StreamedFile result;
+        result.bytes = out.bytes_written();
+        result.crc32c = out.finish(true);
         io::publish_file(temporary, path, replace_existing);
+        return result;
     } catch (...) {
         std::filesystem::remove(temporary, ignored);
         throw;

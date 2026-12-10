@@ -92,15 +92,27 @@ int main(int argc, char** argv) {
                   << " rss_at_start_mib=" << static_cast<double>(before.rss_bytes) / 1048576.0
                   << " output_bytes=" << report.output_bytes
                   << " work_bytes_written=" << report.work_bytes_written << '\n';
-        for (const auto& [name, seconds] : report.step_seconds) {
-            if (name.rfind("shard:", 0) != 0) std::cout << "step " << name << " " << seconds << " s\n";
+        // Wall vs CPU per step: cpu/wall near the thread count => CPU-bound,
+        // around or below 1 with long wall time => I/O-bound.
+        std::map<std::string, std::pair<double, double>> steps;
+        std::map<std::string, double> sys;
+        std::vector<std::string> order;
+        for (std::size_t i = 0; i < report.step_seconds.size(); ++i) {
+            std::string name = report.step_seconds[i].first;
+            if (name.rfind("shard:", 0) == 0) name = "shards";
+            if (!steps.count(name)) order.push_back(name);
+            steps[name].first += report.step_seconds[i].second;
+            steps[name].second += report.step_cpu_seconds[i].second;
+            sys[name] += report.step_sys_seconds[i].second;
         }
-        double shard_seconds = 0.0;
-        for (const auto& [name, seconds] : report.step_seconds) {
-            if (name.rfind("shard:", 0) == 0) shard_seconds += seconds;
+        std::ostringstream steps_json;
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const auto& [wall, cpu] = steps[order[i]];
+            std::cout << "step " << order[i] << " wall_s=" << wall << " cpu_s=" << cpu << " sys_s=" << sys[order[i]]
+                      << " cpu_per_wall=" << (wall > 0 ? cpu / wall : 0.0) << '\n';
+            steps_json << (i ? "," : "") << "\"" << order[i] << "\":{\"wall_s\":" << wall << ",\"cpu_s\":" << cpu
+                       << ",\"sys_s\":" << sys[order[i]] << "}";
         }
-        std::cout << "step shards(total) " << shard_seconds << " s\n";
-
         if (const std::string json_path = get("json", ""); !json_path.empty()) {
             utsname host{};
             (void)::uname(&host);
@@ -120,6 +132,7 @@ int main(int argc, char** argv) {
                  << ",\"peak_rss_mib\":" << peak_mib << ",\"total_seconds\":" << report.total_seconds
                  << ",\"resumed\":" << (report.resumed ? "true" : "false")
                  << ",\"output_bytes\":" << report.output_bytes << ",\"work_bytes_written\":" << report.work_bytes_written
+                 << ",\"steps\":{" << steps_json.str() << "}"
                  << ",\"host\":\"" << host.release << "\"}\n";
         }
         return 0;
