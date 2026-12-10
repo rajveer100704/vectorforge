@@ -1344,6 +1344,22 @@ std::vector<DiskVamanaIndex::RowHit> DiskVamanaIndex::search_rows(
     return hits;
 }
 
+void DiskVamanaIndex::read_rows(std::size_t begin, std::size_t count, std::span<std::uint64_t> ids,
+                                std::span<float> vectors) const {
+    if (!mapping_) throw std::logic_error("disk index is not open");
+    const std::size_t rows = static_cast<std::size_t>(mapping_->header.rows);
+    const std::size_t dimension = static_cast<std::size_t>(mapping_->header.dimension);
+    if (begin > rows || count > rows - begin) throw std::out_of_range("disk index row range is out of range");
+    if (!ids.empty()) {
+        if (ids.size() != count) throw std::invalid_argument("ids span must have count entries");
+        std::memcpy(ids.data(), mapping_->ids() + begin, count * sizeof(std::uint64_t));
+    }
+    if (!vectors.empty()) {
+        if (vectors.size() != count * dimension) throw std::invalid_argument("vectors span must have count * dimension entries");
+        std::memcpy(vectors.data(), mapping_->vectors() + begin * dimension, count * dimension * sizeof(float));
+    }
+}
+
 bool DiskVamanaIndex::has_pq() const noexcept {
     return mapping_ && mapping_->pq != nullptr;
 }

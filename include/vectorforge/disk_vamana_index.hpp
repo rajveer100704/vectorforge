@@ -139,6 +139,10 @@ public:
                                                   std::size_t search_list,
                                                   const std::function<bool(std::uint32_t)>& accept) const;
 
+    // Copy IDs and stored-form vectors of rows [begin, begin + count)
+    // (vectors are L2-normalized for cosine indexes). Either span may be empty.
+    void read_rows(std::size_t begin, std::size_t count, std::span<std::uint64_t> ids, std::span<float> vectors) const;
+
     [[nodiscard]] bool has_pq() const noexcept;
     [[nodiscard]] std::size_t pq_code_size() const noexcept;
 

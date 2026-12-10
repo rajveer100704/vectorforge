@@ -6,6 +6,7 @@
 
 #include "../src/db/id_index.hpp"
 #include "../src/db/manifest.hpp"
+#include "../src/db/storage.hpp"
 #include "../src/db/wal.hpp"
 
 #include <algorithm>
@@ -655,6 +656,158 @@ void test_crash_recovery() {
     }
 }
 
+
+// ---------------------------------------------------------------- targeted audits
+
+void test_delete_bitmap_boundaries() {
+    const auto dir = temp_dir("bitmap");
+    for (const std::uint64_t rows : {1ULL, 63ULL, 64ULL, 65ULL, 200ULL, 4097ULL}) {
+        std::vector<std::uint64_t> bits((rows + 63) / 64, 0);
+        std::set<std::uint64_t> expected;
+        for (const std::uint64_t row : {0ULL, 1ULL, 62ULL, 63ULL, 64ULL, 65ULL, 127ULL, 128ULL, 129ULL, 4095ULL, 4096ULL}) {
+            if (row >= rows) continue;
+            bits[row >> 6U] |= std::uint64_t{1} << (row & 63U);
+            expected.insert(row);
+        }
+        const auto path = dir / ("del-" + std::to_string(rows));
+        const auto record = db::DeleteGeneration::write(path, rows, bits);
+        const auto generation = db::DeleteGeneration::open(path, 1, rows);
+        bool exact = generation->count() == expected.size() && record.size == std::filesystem::file_size(path);
+        for (std::uint64_t row = 0; row < rows; ++row) exact = exact && generation->test(row) == (expected.count(row) != 0);
+        std::vector<std::uint64_t> copy;
+        generation->copy_bits(copy);
+        exact = exact && copy == bits;
+        check(exact, "delete bitmap with " + std::to_string(rows) + " rows reads back exactly at word boundaries");
+        check_throws([&] { (void)db::DeleteGeneration::open(path, 1, rows + 64); }, "delete bitmap rejects a row-count mismatch");
+    }
+    {
+        std::fstream file(dir / "del-200", std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(32 + 9);
+        file.put('\x42');
+    }
+    check_throws([&] { (void)db::DeleteGeneration::open(dir / "del-200", 1, 200); }, "a corrupted delete bitmap is rejected");
+    fs::remove_all(dir);
+}
+
+std::set<std::string> segment_file_names(const fs::path& dir) {
+    std::set<std::string> names;
+    for (const auto& e : fs::directory_iterator(dir / "segments")) names.insert(e.path().filename().string());
+    return names;
+}
+
+void test_file_number_and_generation_recovery() {
+    const auto dir = temp_dir("filenumbers");
+    const auto ops = make_ops(1200, 33, 400);
+    // Crash after a manifest is written but before CURRENT switches, twice.
+    for (int round = 0; round < 2; ++round) {
+        int pipe_fds[2];
+        if (::pipe(pipe_fds) != 0) throw std::runtime_error("pipe");
+        const pid_t child = ::fork();
+        if (child == 0) {
+            ::close(pipe_fds[0]);
+            g_crash_point = "manifest:after_manifest";
+            g_crash_countdown = 2;
+            io::set_fault_handler(crash_handler);
+            crash_child(dir, ops, pipe_fds[1], true);
+        }
+        ::close(pipe_fds[1]);
+        int status = 0;
+        ::waitpid(child, &status, 0);
+        (void)read_acked(pipe_fds[0]);
+        ::close(pipe_fds[0]);
+    }
+    std::uint64_t highest_manifest = 0;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("MANIFEST-", 0) == 0) highest_manifest = std::max<std::uint64_t>(highest_manifest, std::stoull(name.substr(9)));
+    }
+    bool ok = true;
+    try {
+        auto database = Database::open(dir, small_options());
+        const auto generation_at_open = database->stats().manifest_generation;
+        ok = generation_at_open > highest_manifest;
+        const auto before = segment_file_names(dir);
+        for (std::uint64_t id = 0; id < 700; ++id) database->upsert(id, vector_for(id, 77));
+        database->flush();
+        database->compact(true);
+        const auto after = segment_file_names(dir);
+        ok = ok && database->stats().manifest_generation > generation_at_open;
+        // The compaction output is a brand-new file number: its name never existed before.
+        std::size_t new_segments = 0;
+        for (const auto& name : after) {
+            if (name.find(".vfseg") != std::string::npos && before.count(name) == 0) ++new_segments;
+        }
+        ok = ok && database->stats().segments == 1 && new_segments == 1;
+    } catch (const std::exception& error) {
+        std::cerr << "  " << error.what() << '\n';
+        ok = false;
+    }
+    check(ok, "after interrupted manifest publications, generations and file numbers keep increasing without reuse");
+    fs::remove_all(dir);
+}
+
+void test_replay_idempotency() {
+    const auto dir = temp_dir("idempotent");
+    Model model;
+    {
+        auto database = Database::open(dir, small_options());
+        for (std::uint64_t id = 0; id < 250; ++id) {
+            database->upsert(id, vector_for(id, 1));
+            model[id] = vector_for(id, 1);
+        }
+        for (std::uint64_t id = 0; id < 250; id += 5) {
+            database->remove(id);
+            model.erase(id);
+        }
+    }
+    bool same = true;
+    for (int reopen = 0; reopen < 3; ++reopen) {
+        auto database = Database::open(dir, small_options());
+        std::string why;
+        same = same && matches_model(*database, model, 260, why) && database->stats().live_rows == model.size();
+    }
+    check(same, "replaying the same WAL across repeated reopens is idempotent");
+    fs::remove_all(dir);
+}
+
+void test_search_through_deleted_graph_rows() {
+    const auto dir = temp_dir("graph-deletes");
+    auto options = small_options();
+    options.memtable_max_rows = 2500;
+    options.index_min_rows = 1000;
+    options.max_pending_deletes = 1'000'000;
+    auto database = Database::open(dir, options);
+    Model model;
+    for (std::uint64_t id = 0; id < 2400; ++id) {
+        database->upsert(id, vector_for(id, 3));
+        model[id] = vector_for(id, 3);
+    }
+    database->flush();
+    // Delete 70% of the indexed segment: deleted rows stay in the graph as
+    // waypoints but must never be returned.
+    for (std::uint64_t id = 0; id < 2400; ++id) {
+        if (id % 10 < 7) {
+            database->remove(id);
+            model.erase(id);
+        }
+    }
+    bool none_deleted = true;
+    double recall = 0.0;
+    for (int q = 0; q < 30; ++q) {
+        const auto query = vector_for(880'000 + static_cast<std::uint64_t>(q), 1);
+        const auto approx = database->search(query, 10);
+        SearchOptions exact;
+        exact.exact = true;
+        const auto truth = database->search(query, 10, exact);
+        for (const auto& hit : approx) {
+            none_deleted = none_deleted && model.count(hit.id) != 0;
+            for (const auto& t : truth) recall += hit.id == t.id ? 1.0 / 300.0 : 0.0;
+        }
+    }
+    check(none_deleted, "graph search never returns deleted rows while traversing through them");
+    check(recall >= 0.85, "graph search through a 70%-deleted segment keeps recall@10 >= 0.85 (" + std::to_string(recall) + ")");
+    fs::remove_all(dir);
+}
 } // namespace
 
 int main() {
@@ -666,6 +819,10 @@ int main() {
     test_snapshots_and_reclamation();
     test_concurrent_readers();
     test_crash_recovery();
+    test_delete_bitmap_boundaries();
+    test_file_number_and_generation_recovery();
+    test_replay_idempotency();
+    test_search_through_deleted_graph_rows();
     if (failures != 0) {
         std::cerr << failures << " test(s) failed\n";
         return 1;
