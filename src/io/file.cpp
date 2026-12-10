@@ -9,7 +9,10 @@
 #include <stdexcept>
 #include <system_error>
 
+#include <atomic>
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -109,6 +112,11 @@ void File::pwrite_exact(const void* source, std::size_t bytes, std::uint64_t off
 void File::sync() {
     if (fd_ < 0) throw std::logic_error("fsync on a closed file");
     if (::fsync(fd_) != 0) fail("fsync failed", path_, errno);
+}
+
+void File::sync_data() {
+    if (fd_ < 0) throw std::logic_error("fdatasync on a closed file");
+    if (::fdatasync(fd_) != 0) fail("fdatasync failed", path_, errno);
 }
 
 void File::truncate(std::uint64_t size) {
@@ -271,6 +279,82 @@ FileDigest digest_file(const std::filesystem::path& path, std::size_t buffer_byt
         offset += chunk;
     }
     return digest;
+}
+
+MappedFile MappedFile::open(const std::filesystem::path& path) {
+    File file = File::open_read(path);
+    MappedFile mapped;
+    mapped.size_ = static_cast<std::size_t>(file.size());
+    if (mapped.size_ == 0) return mapped;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) fail("cannot open file for mapping", path, errno);
+    void* address = ::mmap(nullptr, mapped.size_, PROT_READ, MAP_SHARED, fd, 0);
+    const int error = errno;
+    (void)::close(fd);
+    if (address == MAP_FAILED) fail("mmap failed", path, error);
+    mapped.data_ = static_cast<const std::byte*>(address);
+    return mapped;
+}
+
+MappedFile::~MappedFile() {
+    if (data_ != nullptr) (void)::munmap(const_cast<std::byte*>(data_), size_);
+}
+
+MappedFile::MappedFile(MappedFile&& other) noexcept : data_(other.data_), size_(other.size_) {
+    other.data_ = nullptr;
+    other.size_ = 0;
+}
+
+MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
+    if (this != &other) {
+        if (data_ != nullptr) (void)::munmap(const_cast<std::byte*>(data_), size_);
+        data_ = other.data_;
+        size_ = other.size_;
+        other.data_ = nullptr;
+        other.size_ = 0;
+    }
+    return *this;
+}
+
+FileLock FileLock::acquire(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) fail("cannot open lock file", path, errno);
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int error = errno;
+        (void)::close(fd);
+        if (error == EWOULDBLOCK) {
+            throw std::runtime_error("database is locked by another process: " + path.string());
+        }
+        fail("flock failed", path, error);
+    }
+    FileLock lock;
+    lock.fd_ = fd;
+    return lock;
+}
+
+FileLock::~FileLock() {
+    if (fd_ >= 0) (void)::close(fd_); // Closing releases the flock.
+}
+
+FileLock::FileLock(FileLock&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
+
+FileLock& FileLock::operator=(FileLock&& other) noexcept {
+    if (this != &other) {
+        if (fd_ >= 0) (void)::close(fd_);
+        fd_ = other.fd_;
+        other.fd_ = -1;
+    }
+    return *this;
+}
+
+namespace {
+std::atomic<FaultHandler> g_fault_handler{nullptr};
+}
+
+void set_fault_handler(FaultHandler handler) noexcept { g_fault_handler.store(handler, std::memory_order_release); }
+
+void fault_point(const char* point) {
+    if (const FaultHandler handler = g_fault_handler.load(std::memory_order_acquire); handler != nullptr) handler(point);
 }
 
 } // namespace vectorforge::io

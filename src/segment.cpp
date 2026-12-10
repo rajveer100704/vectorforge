@@ -1,4 +1,5 @@
 #include "vectorforge/segment.hpp"
+#include "vectorforge/io/file.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -180,6 +181,11 @@ void VectorSegmentWriter::append(std::span<const std::uint64_t> ids,
         throw std::overflow_error("segment row count overflow");
     }
 
+    // Validate the whole batch before writing anything, so a rejected batch
+    // leaves the segment unchanged (v0.10 wrote earlier chunks first).
+    for (const float value : flattened_vectors) {
+        if (!std::isfinite(value)) throw std::invalid_argument("segment vectors cannot contain NaN or infinity");
+    }
     const auto stride = static_cast<std::size_t>(impl_->stride);
     std::vector<std::byte>& buffer = impl_->staging;
     const std::size_t capacity_rows = impl_->configured_buffer_rows;
@@ -242,10 +248,14 @@ void VectorSegmentWriter::finalize() {
     impl_->output.close();
     if (!impl_->output) throw std::runtime_error("failed to close VectorForge segment");
 
-    std::error_code ec;
-    std::filesystem::rename(impl_->temporary_path, impl_->final_path, ec);
-    if (ec) throw std::filesystem::filesystem_error("failed to publish immutable segment",
-                                                    impl_->temporary_path, impl_->final_path, ec);
+    // Durable, no-replace publication: fsync the file, rename only if the
+    // destination does not exist (RENAME_NOREPLACE), fsync the directory.
+    try {
+        io::publish_file(impl_->temporary_path, impl_->final_path, false);
+    } catch (const std::system_error& error) {
+        throw std::filesystem::filesystem_error("failed to publish immutable segment",
+                                                impl_->temporary_path, impl_->final_path, error.code());
+    }
     impl_->is_finalized = true;
 }
 

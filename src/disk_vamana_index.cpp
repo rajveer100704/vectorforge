@@ -1246,6 +1246,104 @@ std::vector<SearchResult> DiskVamanaIndex::search(std::span<const float> query,
     return results;
 }
 
+std::vector<DiskVamanaIndex::RowHit> DiskVamanaIndex::search_rows(
+    std::span<const float> query, std::size_t top_k, std::size_t search_list,
+    const std::function<bool(std::uint32_t)>& accept) const {
+    if (!mapping_) throw std::logic_error("disk index is not open");
+    const auto& header = mapping_->header;
+    const std::size_t rows = static_cast<std::size_t>(header.rows);
+    const std::size_t dimension = static_cast<std::size_t>(header.dimension);
+    if (query.size() != dimension) throw std::invalid_argument("query dimension does not match disk index dimension");
+    if (search_list == 0) throw std::invalid_argument("search_list must be greater than zero");
+    if (top_k == 0) return {};
+    const auto* ids = mapping_->ids();
+    const auto* vectors = mapping_->vectors();
+    const auto* norms = mapping_->norms();
+    const auto* offsets = mapping_->offsets();
+    const auto* neighbors = mapping_->neighbors();
+    const Metric metric = static_cast<Metric>(header.metric);
+
+    std::vector<float> normalized(query.begin(), query.end());
+    float query_norm = 1.0F;
+    if (metric == Metric::cosine) {
+        double norm_squared = 0.0;
+        for (const float value : normalized) norm_squared += static_cast<double>(value) * static_cast<double>(value);
+        if (norm_squared <= 1e-30) {
+            query_norm = 0.0F;
+        } else {
+            const double inverse = 1.0 / std::sqrt(norm_squared);
+            for (float& value : normalized) value = static_cast<float>(static_cast<double>(value) * inverse);
+        }
+    }
+    const auto distance_to_row = [&](std::size_t row) -> float {
+        const float* candidate = vectors + row * dimension;
+        if (metric == Metric::l2) {
+            double sum = 0.0;
+            for (std::size_t d = 0; d < dimension; ++d) {
+                const double delta = static_cast<double>(normalized[d]) - static_cast<double>(candidate[d]);
+                sum += delta * delta;
+            }
+            return static_cast<float>(sum);
+        }
+        if (query_norm == 0.0F && norms[row] == 0.0F) return 0.0F;
+        if (query_norm == 0.0F || norms[row] == 0.0F) return 1.0F;
+        double dot = 0.0;
+        for (std::size_t d = 0; d < dimension; ++d) dot += static_cast<double>(normalized[d]) * static_cast<double>(candidate[d]);
+        return static_cast<float>(1.0 - std::clamp(dot, -1.0, 1.0));
+    };
+
+    // Beam traversal over all rows (accepted or not); `results` keeps the
+    // best accepted rows seen.
+    const std::size_t beam = std::min(std::max(search_list, top_k), rows);
+    std::priority_queue<Candidate, std::vector<Candidate>, FrontierMin> frontier(FrontierMin{ids});
+    std::priority_queue<Candidate, std::vector<Candidate>, BestMax> best(BestMax{ids});
+    std::priority_queue<Candidate, std::vector<Candidate>, BestMax> results(BestMax{ids});
+    VisitedRows visited(rows);
+    const auto consider = [&](const Candidate& candidate) {
+        if (!accept(candidate.row)) return;
+        results.push(candidate);
+        if (results.size() > top_k) results.pop();
+    };
+    const auto entry = static_cast<std::size_t>(header.entrypoint);
+    const Candidate first{static_cast<std::uint32_t>(entry), distance_to_row(entry)};
+    frontier.push(first);
+    best.push(first);
+    consider(first);
+    (void)visited.insert(static_cast<std::uint32_t>(entry));
+    while (!frontier.empty()) {
+        const Candidate current = frontier.top();
+        frontier.pop();
+        if (beam < rows && best.size() >= beam && current.distance > best.top().distance) break;
+        const std::uint64_t begin = offsets[current.row];
+        const std::uint64_t end = offsets[static_cast<std::size_t>(current.row) + 1];
+        if (end < begin || end > header.edges || end - begin > header.max_degree) {
+            throw std::runtime_error("disk index contains an invalid adjacency range");
+        }
+        for (std::uint64_t edge = begin; edge < end; ++edge) {
+            const std::uint32_t neighbor = neighbors[static_cast<std::size_t>(edge)];
+            if (neighbor >= rows) throw std::runtime_error("disk index contains an out-of-range neighbor");
+            if (!visited.insert(neighbor)) continue;
+            const Candidate candidate{neighbor, distance_to_row(neighbor)};
+            const bool worth_expanding = best.size() < beam || candidate.distance < best.top().distance ||
+                (candidate.distance == best.top().distance && ids[candidate.row] < ids[best.top().row]);
+            if (!worth_expanding) continue;
+            frontier.push(candidate);
+            best.push(candidate);
+            consider(candidate);
+            if (best.size() > beam) best.pop();
+        }
+    }
+    std::vector<RowHit> hits;
+    hits.reserve(results.size());
+    while (!results.empty()) {
+        const Candidate c = results.top();
+        results.pop();
+        hits.push_back(RowHit{c.row, ids[c.row], c.distance});
+    }
+    std::reverse(hits.begin(), hits.end());
+    return hits;
+}
+
 bool DiskVamanaIndex::has_pq() const noexcept {
     return mapping_ && mapping_->pq != nullptr;
 }

@@ -21,6 +21,11 @@ add_library(vectorforge
     src/io/file.cpp
     src/memory_budget.cpp
     src/out_of_core_builder.cpp
+    src/db/wal.cpp
+    src/db/manifest.cpp
+    src/db/id_index.cpp
+    src/db/storage.cpp
+    src/db/database.cpp
 )
 find_package(Threads REQUIRED)
 target_link_libraries(vectorforge PUBLIC Threads::Threads)
@@ -76,4 +81,7 @@ if(VECTORFORGE_BUILD_TESTS)
     target_compile_definitions(vectorforge_tests PRIVATE
         VECTORFORGE_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     add_test(NAME vectorforge_tests COMMAND vectorforge_tests)
+    add_executable(vectorforge_db_tests tests/test_db.cpp)
+    target_link_libraries(vectorforge_db_tests PRIVATE vectorforge)
+    add_test(NAME vectorforge_db_tests COMMAND vectorforge_db_tests)
 endif()

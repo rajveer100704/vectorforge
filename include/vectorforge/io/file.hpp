@@ -33,6 +33,7 @@ public:
     void pread_exact(void* destination, std::size_t bytes, std::uint64_t offset) const;
     void pwrite_exact(const void* source, std::size_t bytes, std::uint64_t offset);
     void sync();                 // fsync (data + metadata).
+    void sync_data();            // fdatasync (data + size), used for WAL commits.
     void truncate(std::uint64_t size);
     void advise_dontneed() const noexcept; // Drop this file's pages from the page cache.
     [[nodiscard]] std::uint64_t size() const;
@@ -121,5 +122,47 @@ struct FileDigest {
     std::uint32_t crc = 0;
 };
 [[nodiscard]] FileDigest digest_file(const std::filesystem::path& path, std::size_t buffer_bytes = 1U << 20U);
+
+// Read-only memory mapping of a whole file (pages fault in on demand).
+class MappedFile {
+public:
+    MappedFile() noexcept = default;
+    ~MappedFile();
+    MappedFile(MappedFile&& other) noexcept;
+    MappedFile& operator=(MappedFile&& other) noexcept;
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    [[nodiscard]] static MappedFile open(const std::filesystem::path& path);
+    [[nodiscard]] const std::byte* data() const noexcept { return data_; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+
+private:
+    const std::byte* data_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+// Exclusive advisory lock on a file (flock). Fails immediately if another
+// process holds it; released on destruction or process exit.
+class FileLock {
+public:
+    FileLock() noexcept = default;
+    ~FileLock();
+    FileLock(FileLock&& other) noexcept;
+    FileLock& operator=(FileLock&& other) noexcept;
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    [[nodiscard]] static FileLock acquire(const std::filesystem::path& path);
+
+private:
+    int fd_ = -1;
+};
+
+// Named fault-injection points for crash-consistency tests. Production code
+// calls fault_point("name") at critical steps; a test installs a handler
+// (e.g. one that calls _exit) to simulate a crash exactly there. With no
+// handler installed this is a single relaxed atomic load.
+using FaultHandler = void (*)(const char* point);
+void set_fault_handler(FaultHandler handler) noexcept;
+void fault_point(const char* point);
 
 } // namespace vectorforge::io

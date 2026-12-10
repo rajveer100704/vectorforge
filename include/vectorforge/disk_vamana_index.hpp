@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -125,6 +126,18 @@ public:
         std::size_t search_list = 256,
         std::size_t rerank_candidates = 128,
         RerankBackend rerank_backend = RerankBackend::mmap) const;
+
+    struct RowHit {
+        std::uint32_t row = 0;
+        std::uint64_t id = 0;
+        float distance = 0.0F;
+    };
+    // Beam search like search(), but rows for which `accept(row)` is false are
+    // still traversed (they keep the graph navigable) and never returned.
+    // Returns up to top_k accepted rows, closest first, with row numbers.
+    [[nodiscard]] std::vector<RowHit> search_rows(std::span<const float> query, std::size_t top_k,
+                                                  std::size_t search_list,
+                                                  const std::function<bool(std::uint32_t)>& accept) const;
 
     [[nodiscard]] bool has_pq() const noexcept;
     [[nodiscard]] std::size_t pq_code_size() const noexcept;
