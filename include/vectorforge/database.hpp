@@ -83,6 +83,9 @@ struct SearchOptions {
     std::size_t search_list = 64;  // Beam width L per indexed segment (scaled up by deleted fraction).
     // When true every segment is searched exhaustively (exact results; testing/ground truth).
     bool exact = false;
+    // Threads used to search one query's segments in parallel (1 = sequential).
+    // Results are identical for any value; useful when many segments exist.
+    std::size_t segment_threads = 1;
 };
 
 // An ordered, atomic group of operations.

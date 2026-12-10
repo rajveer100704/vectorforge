@@ -33,3 +33,5 @@
 # Local build trees (release / sanitizer configurations)
 /build-*/
 /build-logs/
+/.venv/
+/dist/

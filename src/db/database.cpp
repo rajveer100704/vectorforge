@@ -4,6 +4,7 @@
 #include "manifest.hpp"
 #include "storage.hpp"
 #include "wal.hpp"
+#include "../parallel.hpp"
 
 #include "vectorforge/io/file.hpp"
 #include "vectorforge/out_of_core_builder.hpp"
@@ -1011,12 +1012,18 @@ std::vector<SearchHit> search_state(const Snapshot::State& state, std::span<cons
         }
         ++source;
     }
-    // Segments, newest first.
-    std::vector<float> scratch(state.dimension);
-    for (auto it = v.segments.rbegin(); it != v.segments.rend(); ++it, ++source) {
-        const auto& ref = *it;
+    // Segments, newest first. Each segment's candidates go to its own slot,
+    // so the merged result does not depend on segment_threads.
+    const std::size_t segment_count = v.segments.size();
+    const std::size_t first_segment_source = source;
+    std::vector<std::vector<Candidate>> per_segment(segment_count);
+    detail::parallel_for(0, segment_count, std::max<std::size_t>(options.segment_threads, 1), 1,
+                         [&](std::size_t index, std::size_t) {
+        const auto& ref = v.segments[segment_count - 1 - index];
+        const std::size_t segment_source = first_segment_source + index;
+        std::vector<float> scratch(state.dimension);
         const auto rows = ref.data->rows();
-        std::vector<Candidate> local;
+        auto& local = per_segment[index];
         const auto* graph = ref.data->graph();
         if (graph != nullptr && !options.exact) {
             // Widen the beam in proportion to the deleted fraction (bounded).
@@ -1025,18 +1032,18 @@ std::vector<SearchHit> search_state(const Snapshot::State& state, std::span<cons
             const auto list = static_cast<std::size_t>(std::ceil(static_cast<double>(std::max(options.search_list, top_k)) * widen));
             const auto hits = graph->search_rows(query, top_k, std::min<std::size_t>(list, rows),
                                                  [&](std::uint32_t row) { return !ref.deleted_at(row, state.lsn); });
-            for (const auto& hit : hits) local.push_back(Candidate{hit.distance, hit.id, source});
+            for (const auto& hit : hits) local.push_back(Candidate{hit.distance, hit.id, segment_source});
         } else {
             for (std::uint32_t row = 0; row < rows; ++row) {
                 if (ref.deleted_at(row, state.lsn)) continue;
                 const auto raw = ref.data->vectors().vector(row);
                 const bool zero = db::to_stored(state.metric, raw.data(), scratch.data(), state.dimension);
                 local.push_back(Candidate{db::exact_distance(state.metric, stored, scratch.data(), zero, state.dimension),
-                                          ref.data->vectors().id(row), source});
+                                          ref.data->vectors().id(row), segment_source});
             }
         }
-        keep_best(local);
-    }
+    });
+    for (auto& local : per_segment) keep_best(local);
     // Defensive deduplication: at most one visible version per id should
     // exist; if not, keep the newest source's.
     std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {

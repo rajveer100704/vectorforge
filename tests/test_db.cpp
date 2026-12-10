@@ -409,8 +409,10 @@ void test_concurrent_readers() {
             while (!stop.load()) {
                 const Snapshot snap = database->snapshot();
                 const auto query = vector_for(500'000 + (q++ % 50), 1);
+                SearchOptions parallel;
+                parallel.segment_threads = 3;
                 const auto first = snap.search(query, 10);
-                const auto second = snap.search(query, 10);
+                const auto second = snap.search(query, 10, parallel); // Must equal the sequential result.
                 std::set<std::uint64_t> ids;
                 bool ok = first.size() == second.size();
                 for (std::size_t i = 0; ok && i < first.size(); ++i) {

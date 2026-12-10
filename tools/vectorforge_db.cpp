@@ -3,7 +3,8 @@
 //   vectorforge_db create  --db DIR --dim N [--metric l2|cosine]
 //   vectorforge_db ingest  --db DIR --vecs FILE [--rows N] [--batch 1000] [--id-offset 0]
 //   vectorforge_db churn   --db DIR --vecs FILE --rows N [--update-fraction 0.1] [--delete-fraction 0.1] [--seed 1]
-//   vectorforge_db bench   --db DIR --query FILE [--queries 200] [--k 10] [--lists 20,40,80,160] [--threads 4] [--json FILE]
+//   vectorforge_db bench   --db DIR --query FILE [--queries 200] [--k 10] [--lists 20,40,80,160] [--threads 4]
+//                          [--segment-threads 1] [--json FILE]
 //   vectorforge_db stats   --db DIR
 //   vectorforge_db flush   --db DIR
 //   vectorforge_db compact --db DIR [--force 1]
@@ -72,7 +73,8 @@ DatabaseOptions options_from(const Args& args) {
     options.graph_build_list = args.size("L", 64);
     options.paranoid_checks = args.command == "verify";
     if (args.get("no-sync") == "1") options.wal_sync = WalSyncMode::no_sync;
-    options.create_if_missing = args.command == "create" || args.command == "migrate";
+    // Creating requires a dimension; other commands open existing databases only.
+    options.create_if_missing = args.command == "create" || args.command == "migrate" || options.dimension != 0;
     return options;
 }
 
@@ -205,6 +207,7 @@ int bench(const Args& args, Database& database) {
     for (std::size_t s = 0; s < lists.size(); ++s) {
         SearchOptions options;
         options.search_list = lists[s];
+        options.segment_threads = args.size("segment-threads", 1);
         std::vector<double> latencies(queries);
         double recall1 = 0.0, recall10 = 0.0;
         for (std::size_t q = 0; q < queries; ++q) {
@@ -249,7 +252,8 @@ int bench(const Args& args, Database& database) {
         (void)::uname(&host);
         if (const auto parent = fs::path(json_path).parent_path(); !parent.empty()) fs::create_directories(parent);
         std::ofstream json(json_path, std::ios::app);
-        json << "{\"label\":\"" << args.get("label") << "\",\"live_rows\":" << stats.live_rows
+        json << "{\"label\":\"" << args.get("label") << "\",\"segment_threads\":" << args.size("segment-threads", 1)
+             << ",\"live_rows\":" << stats.live_rows
              << ",\"segments\":" << stats.segments << ",\"deleted_rows\":" << stats.deleted_rows
              << ",\"disk_bytes\":" << stats.disk_bytes << ",\"queries\":" << queries << ",\"k\":" << k
              << ",\"ground_truth\":\"exact snapshot search\",\"exact_ground_truth_s\":" << truth_seconds
