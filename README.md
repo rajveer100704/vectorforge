@@ -1,6 +1,6 @@
 # VectorForge
 
-Version: **0.12.0**
+Version: **0.12.0 development snapshot** (not yet released; see [docs/STATUS.md](docs/STATUS.md) for completed work, unfinished tasks and how to resume)
 
 VectorForge is a C++20 vector database engine and approximate-nearest-neighbor (ANN) research project. v0.12 integrates three things:
 

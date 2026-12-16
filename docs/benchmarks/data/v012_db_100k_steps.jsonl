@@ -1,0 +1,7 @@
+{"scale": "100k", "step": "db_ingest", "ok": false, "wall_s": 0.03, "peak_rss_mib": 4.7, "host": "DESKTOP-057AEM9", "time": "2026-12-10T09:50:57"}
+{"scale": "100k", "step": "db_ingest", "ok": true, "wall_s": 21.63, "peak_rss_mib": 572.1, "host": "DESKTOP-057AEM9", "time": "2026-12-10T09:51:33"}
+{"scale": "100k", "step": "db_bench_fresh", "ok": true, "wall_s": 8.74, "peak_rss_mib": 118.1, "host": "DESKTOP-057AEM9", "time": "2026-12-10T09:51:42"}
+{"scale": "100k", "step": "db_churn", "ok": true, "wall_s": 0.23, "peak_rss_mib": 510.3, "host": "DESKTOP-057AEM9", "time": "2026-12-10T09:51:42"}
+{"scale": "100k", "step": "db_bench_churned", "ok": true, "wall_s": 12.22, "peak_rss_mib": 131.0, "host": "DESKTOP-057AEM9", "time": "2026-12-10T09:51:54"}
+{"scale": "100k", "step": "db_compact", "ok": true, "wall_s": 20.94, "peak_rss_mib": 76.7, "host": "DESKTOP-057AEM9", "time": "2026-12-10T09:52:15"}
+{"scale": "100k", "step": "db_bench_compacted", "ok": true, "wall_s": 3.07, "peak_rss_mib": 129.2, "host": "DESKTOP-057AEM9", "time": "2026-12-10T09:52:18"}

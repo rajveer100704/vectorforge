@@ -103,6 +103,11 @@ def main():
         os.makedirs(os.path.dirname(log), exist_ok=True)
         if name == "segments" and os.path.isdir(seg_dir):
             shutil.rmtree(seg_dir)
+        db_dir = os.path.join(work, f"db-{tag}")
+        if name == "db_ingest" and os.path.isdir(db_dir):
+            # An interrupted ingest leaves a partial database: restart from empty
+            # so the measured ingest covers the whole dataset.
+            shutil.rmtree(db_dir)
         print(f"[run ] {name}", flush=True)
         total_wall, peak_rss, ok = 0.0, 0.0, True
         for cmd in commands:
